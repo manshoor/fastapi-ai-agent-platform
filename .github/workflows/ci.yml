@@ -218,13 +218,13 @@ jobs:
     needs: [lint, test, ai-qa, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # packages for GHCR; the last three are the actions/attest README's list.
+    # packages for GHCR; id-token and attestations for actions/attest. It uses
+    # artifact-metadata only with push-to-registry, which is off, in an organization's repository.
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-      artifact-metadata: write
     env:
       REGISTRY: ghcr.io/manshoor
     steps:

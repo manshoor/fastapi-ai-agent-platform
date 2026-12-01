@@ -21,13 +21,13 @@ GATES = ("lint", "test", "ai-qa", "image")
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
 READ_LEVELS = {"read", "none"}
-# The pinned actions/attest README lists the last three.
+# The pinned actions/attest needs the last two to sign and store. It uses
+# artifact-metadata only with push-to-registry, which is off, in an organization's repository.
 PUBLISH_PERMISSIONS = {
     "contents": "read",
     "packages": "write",
     "id-token": "write",
     "attestations": "write",
-    "artifact-metadata": "write",
 }
 PUBLISH_IF = (
     "github.event_name == 'push' && github.ref == 'refs/heads/main' "
