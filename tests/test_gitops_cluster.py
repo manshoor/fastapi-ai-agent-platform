@@ -466,6 +466,37 @@ def test_the_argocd_url_names_an_exact_version():
     assert script.ARGOCD_URL.startswith("https://")
 
 
+class _Response:
+    def __init__(self, body: bytes):
+        self.body = body
+        self.sizes: list[int] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        return False
+
+    def read(self, size: int) -> bytes:
+        self.sizes.append(size)
+        return self.body
+
+
+def test_a_downloaded_manifest_is_checked(monkeypatch):
+    response = _Response(b"other")
+    urls = []
+
+    def urlopen(url, timeout):
+        urls.append(url)
+        return response
+
+    monkeypatch.setattr(script.urllib.request, "urlopen", urlopen)
+    with pytest.raises(script.ClusterError, match="SHA-256"):
+        script._download_manifest()
+    assert urls == [script.ARGOCD_URL]
+    assert response.sizes == [script.ARGOCD_MAX_BYTES]
+
+
 def test_another_argocd_manifest_is_refused():
     with pytest.raises(script.ClusterError, match="SHA-256"):
         script.check_manifest(b"other")
