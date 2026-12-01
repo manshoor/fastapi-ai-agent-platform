@@ -1,6 +1,8 @@
-FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
+# uv 0.13.6, released 2026-10-27; this index built 2026-10-27.
+FROM ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 AS uv
 
-FROM python:3.13-slim-bookworm AS runtime
+# Python 3.13.18, released 2026-10-25; this index built 2026-11-05.
+FROM python:3.13.18-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72 AS runtime
 COPY --from=uv /uv /uvx /usr/local/bin/
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
@@ -44,6 +46,8 @@ COPY --chown=app:app observability/collector.yaml observability/collector.langfu
 COPY --chown=app:app compose.ai.langfuse.yaml ./
 # Read by tests/test_delivery.py.
 COPY --chown=app:app .github ./.github
+COPY --chown=app:app Dockerfile ./
+COPY --chown=app:app docker/postgres/Dockerfile ./docker/postgres/
 # Read by the GitOps script tests.
 COPY --chown=app:app deploy ./deploy
 RUN uv sync --locked --no-editable \

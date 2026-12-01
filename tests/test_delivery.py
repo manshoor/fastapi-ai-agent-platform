@@ -892,6 +892,44 @@ def test_the_throwaway_registry_is_pinned_by_digest():
     )
 
 
+# Base images
+
+DOCKERFILES = ("Dockerfile", "docker/postgres/Dockerfile")
+FROM_LINE = re.compile(r"FROM (?P<image>\S+)( AS (?P<stage>\S+))?")
+# <name>:<version>@<index digest>: the tag says which release, the digest fixes the bytes.
+DIGEST_IMAGE = re.compile(r"[\w.-]+(/[\w.-]+)*:[\w.-]+@sha256:[0-9a-f]{64}")
+
+
+def test_every_dockerfile_is_checked():
+    found = {
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("Dockerfile*")
+        if not any(part.startswith(".") for part in path.relative_to(ROOT).parts)
+    }
+    assert found == set(DOCKERFILES)
+
+
+@pytest.mark.parametrize("name", DOCKERFILES)
+def test_every_base_image_is_pinned_by_digest(name):
+    lines = (ROOT / name).read_text().splitlines()
+    stages = set()
+    for number, line in enumerate(lines):
+        if not re.match(r"\s*FROM\b", line, re.IGNORECASE):
+            continue
+        match = FROM_LINE.fullmatch(line)
+        assert match, line
+        if match["image"] not in stages:
+            assert DIGEST_IMAGE.fullmatch(match["image"]), line
+            # The comment above names the release and the build date.
+            assert lines[number - 1].startswith("# "), line
+        if match["stage"]:
+            stages.add(match["stage"])
+    # Copying from an image instead of a stage would skip the pin.
+    for line in lines:
+        for source in re.findall(r"--from=(\S+)", line):
+            assert source in stages, line
+
+
 # Image build
 
 
