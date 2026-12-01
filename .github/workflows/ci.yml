@@ -18,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # One group per event: a manual run never queues behind, or replaces, a main push.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   # A main run may be publishing: let it finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 

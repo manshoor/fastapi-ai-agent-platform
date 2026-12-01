@@ -865,6 +865,13 @@ def test_only_pull_request_runs_are_cancelled():
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
+def test_manual_runs_never_queue_with_pushes():
+    # One group per event: a manual run on main can neither wait behind a publish nor
+    # replace a push run that is waiting to publish.
+    concurrency = _load(CI)["concurrency"]
+    assert concurrency["group"] == "ci-${{ github.event_name }}-${{ github.ref }}"
+
+
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
 def test_checkouts_keep_no_credentials(path):
     for step in _steps(_load(path)):
