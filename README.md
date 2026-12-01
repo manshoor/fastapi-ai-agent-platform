@@ -208,10 +208,10 @@ Every `main` commit whose CI passes is published to GHCR (GitHub's registry) as 
 The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
-- `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms.
+- `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
 - `publish` (`main` pushes only) needs `lint`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
 
-Re-running a failed `publish` within a day reuses the saved images. After that, re-run all jobs: the images are rebuilt and tested again, so their digests change.
+A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The next `main` commit publishes normally.
 
 Check that an image came from this repository's `main` at a commit (needs `gh` signed in):
 
@@ -245,7 +245,7 @@ Docker Compose is the supported way to run the app. This demo shows the publishe
 - `manifests` renders `deploy/app`, runs `scripts/check_deploy.py`, and re-checks every image pin's signed build record.
 - `cluster` runs `scripts/gitops_cluster.py up` at the PR head, then `scripts/smoke_gitops.py`. It proves amd64 only. The checks:
   - Synced and Healthy at that commit;
-  - every pinned workload's pods run the digest pinned in `deploy/app/images/`. It logs each workload name and digest, nothing else;
+  - every pinned workload's pods run the digest pinned in `deploy/app/images/`, and `redis`, `kafka` and `topic-init` run the digests `check_deploy.py` fixes. It logs each workload name and digest, nothing else;
   - `smoke.py`, then `smoke_ai.py`, `smoke_rag.py` and `smoke_assistant.py`, through a loopback port-forward. The job installs poppler, and fails without `pdftoppm`, so OCR really runs;
   - the network paths, probed over TCP from inside every long-running pod. The Python pods (`api`, `provider`, the dispatcher and workers) try every planned path: exactly the planned ones are open. `db`, `redis` and `kafka` try only their own port and the internet. No pod opens a TCP connection to the internet; cluster DNS still resolves outside names;
   - Argo CD undoing a manual scale to 0;

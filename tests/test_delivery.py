@@ -21,13 +21,13 @@ GATES = ("lint", "test", "ai-qa", "image")
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
 READ_LEVELS = {"read", "none"}
-# The pinned actions/attest README lists the last three.
+# The pinned actions/attest needs the last two to sign and store. It uses
+# artifact-metadata only with push-to-registry, which is off, in an organization's repository.
 PUBLISH_PERMISSIONS = {
     "contents": "read",
     "packages": "write",
     "id-token": "write",
     "attestations": "write",
-    "artifact-metadata": "write",
 }
 PUBLISH_IF = (
     "github.event_name == 'push' && github.ref == 'refs/heads/main' "
@@ -865,6 +865,13 @@ def test_only_pull_request_runs_are_cancelled():
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
+def test_manual_runs_never_queue_with_pushes():
+    # One group per event: a manual run on main can neither wait behind a publish nor
+    # replace a push run that is waiting to publish.
+    concurrency = _load(CI)["concurrency"]
+    assert concurrency["group"] == "ci-${{ github.event_name }}-${{ github.ref }}"
+
+
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
 def test_checkouts_keep_no_credentials(path):
     for step in _steps(_load(path)):
@@ -879,10 +886,59 @@ def test_pull_requests_run_the_script_that_publishes():
     assert SCRIPT in _commands(_jobs()["publish-check"])
 
 
+def test_pull_requests_check_a_rerun_and_a_moved_tag():
+    (step,) = [
+        step
+        for step in _jobs()["publish-check"]["steps"]
+        if step.get("name") == "Publish again, then refuse a moved tag"
+    ]
+    # Run twice more: once unchanged, once after the app's tag was moved.
+    assert step["run"].count(SCRIPT) == 2
+    assert "names another index" in step["run"]
+
+
 def test_the_throwaway_registry_is_pinned_by_digest():
     assert re.search(
         r"\bregistry:[\w.]+@sha256:[0-9a-f]{64}\b", _commands(_jobs()["publish-check"])
     )
+
+
+# Base images
+
+DOCKERFILES = ("Dockerfile", "docker/postgres/Dockerfile")
+FROM_LINE = re.compile(r"FROM (?P<image>\S+)( AS (?P<stage>\S+))?")
+# <name>:<version>@<index digest>: the tag says which release, the digest fixes the bytes.
+DIGEST_IMAGE = re.compile(r"[\w.-]+(/[\w.-]+)*:[\w.-]+@sha256:[0-9a-f]{64}")
+
+
+def test_every_dockerfile_is_checked():
+    found = {
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("Dockerfile*")
+        if not any(part.startswith(".") for part in path.relative_to(ROOT).parts)
+    }
+    assert found == set(DOCKERFILES)
+
+
+@pytest.mark.parametrize("name", DOCKERFILES)
+def test_every_base_image_is_pinned_by_digest(name):
+    lines = (ROOT / name).read_text().splitlines()
+    stages = set()
+    for number, line in enumerate(lines):
+        if not re.match(r"\s*FROM\b", line, re.IGNORECASE):
+            continue
+        match = FROM_LINE.fullmatch(line)
+        assert match, line
+        if match["image"] not in stages:
+            assert DIGEST_IMAGE.fullmatch(match["image"]), line
+            # The comment above names the release and the build date.
+            assert lines[number - 1].startswith("# "), line
+        if match["stage"]:
+            stages.add(match["stage"])
+    # Copying from an image instead of a stage would skip the pin.
+    for line in lines:
+        for source in re.findall(r"--from=(\S+)", line):
+            assert source in stages, line
 
 
 # Image build

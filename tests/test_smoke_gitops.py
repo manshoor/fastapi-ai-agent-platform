@@ -175,10 +175,25 @@ def test_the_logged_images_hold_names_and_digests_only():
 
 def test_every_pinned_workload_is_checked():
     pinned = smoke.pinned_digests()
-    assert set(pinned) == set(smoke.checker.PIN_NAMES)
+    outside = smoke.checker.OUTSIDE_IMAGES
+    assert set(pinned) == set(smoke.checker.PIN_NAMES) | set(outside)
     pins = smoke.checker.promote.parse_pins((smoke.checker.APP / smoke.checker.PINS).read_text())
     for name, pin_name in smoke.checker.PIN_NAMES.items():
         assert pinned[name] == pins[pin_name].digest
+    # Images from outside this repository: the digests check_deploy.py fixes.
+    assert (
+        pinned["redis"]
+        == "sha256:" + "44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b"
+    )
+    kafka = "sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e"
+    assert pinned["kafka"] == pinned["topic-init"] == kafka
+
+
+def test_an_outside_image_without_a_digest_is_refused(monkeypatch):
+    outside = {**smoke.checker.OUTSIDE_IMAGES, "redis": "redis:7.4.11"}
+    monkeypatch.setattr(smoke.checker, "OUTSIDE_IMAGES", outside)
+    with pytest.raises(smoke.SmokeError, match="redis"):
+        smoke.pinned_digests()
 
 
 def test_the_failing_patch_fits_the_manifests():

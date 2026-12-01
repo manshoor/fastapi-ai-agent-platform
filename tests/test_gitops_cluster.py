@@ -25,6 +25,9 @@ checker = _load("check_deploy")
 COMMIT = "a" * 40
 ARGOCD = "quay.io/argoproj/argocd:v3.6.1"
 REDIS = "public.ecr.aws/docker/library/redis:8.10.1-alpine"
+# Seconds of "Start the cluster" kept for kind and Argo CD's rollout when every pull
+# times out. Run 45934742967 took 67 s for the whole step, pulls included.
+START_RESERVE_SECONDS = 100
 # The shape of Argo CD's workloads: an image line, sometimes a policy line after it.
 MANIFEST = f"""\
 apiVersion: apps/v1
@@ -377,7 +380,8 @@ def test_a_failed_pull_is_retried_then_the_next_source_is_used(tools):
     tools.answers.append(("public.ecr.aws/docker/library/redis@", script.ClusterError("429")))
     script.up(None)
     redis = [line for line in _pulls(tools) if "redis" in line]
-    attempts = script.PULL_ATTEMPTS
+    # Two tries per source: a literal, so fewer tries fail here.
+    attempts = 2
     assert [line.split()[-1] for line in redis] == [
         f"public.ecr.aws/docker/library/redis@{_digest(REDIS)}"
     ] * attempts + [f"docker.io/library/redis@{_digest(REDIS)}"]
@@ -389,8 +393,18 @@ def test_argocd_is_not_applied_if_an_image_cannot_be_pulled(tools):
     with pytest.raises(script.ClusterError, match="could not be pulled"):
         script.up(None)
     sources = len(script.ARGOCD_IMAGES[ARGOCD].sources)
-    assert len(_pulls(tools)) == script.PULL_ATTEMPTS * sources
+    assert len(_pulls(tools)) == 2 * sources
     assert not [stdin for _, stdin in tools.calls if "argocd-redis" in stdin]
+
+
+def test_each_pulled_reference_is_logged(tools, capsys):
+    script.up(None)
+    pulled = [line for line in capsys.readouterr().out.splitlines() if line.startswith("pulled")]
+    # Names and digests only.
+    assert pulled == [
+        f"pulled quay.io/argoproj/argocd@{_digest(ARGOCD)}",
+        f"pulled public.ecr.aws/docker/library/redis@{_digest(REDIS)}",
+    ]
 
 
 def test_each_pull_has_its_own_time_limit(tools):
@@ -427,21 +441,60 @@ def test_argocd_images_are_pinned_by_digest():
     assert ARGOCD.rsplit(":", 1)[1] in script.ARGOCD_URL
 
 
-def test_the_pulls_fit_the_start_step():
+def test_the_pulls_fit_the_start_step(monkeypatch):
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "gitops.yml").read_text())
     (step,) = [
         s for s in workflow["jobs"]["cluster"]["steps"] if s.get("name") == "Start the cluster"
     ]
-    attempts = sum(len(image.sources) for image in script.ARGOCD_IMAGES.values())
-    attempts *= script.PULL_ATTEMPTS
-    worst = attempts * (script.PULL_SECONDS + script.PULL_WAIT_SECONDS)
-    # Half the step: the cluster and Argo CD's rollout need the rest.
-    assert worst <= step["timeout-minutes"] * 60 / 2
+    spent: list[float] = []
+
+    def time_out(command, stdin="", timeout=0):
+        spent.append(timeout)
+        raise script.ClusterError("timed out")
+
+    # The worst case: every pull runs to its time limit, with the sleeps between them.
+    monkeypatch.setattr(script, "run", time_out)
+    monkeypatch.setattr(script.time, "sleep", spent.append)
+    for image in script.ARGOCD_IMAGES.values():
+        with pytest.raises(script.ClusterError):
+            script._pull(image)
+    assert sum(spent) <= step["timeout-minutes"] * 60 - START_RESERVE_SECONDS
 
 
 def test_the_argocd_url_names_an_exact_version():
     assert "/argo-cd/v3.6.1/" in script.ARGOCD_URL
     assert script.ARGOCD_URL.startswith("https://")
+
+
+class _Response:
+    def __init__(self, body: bytes):
+        self.body = body
+        self.sizes: list[int] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        return False
+
+    def read(self, size: int) -> bytes:
+        self.sizes.append(size)
+        return self.body
+
+
+def test_a_downloaded_manifest_is_checked(monkeypatch):
+    response = _Response(b"other")
+    urls = []
+
+    def urlopen(url, timeout):
+        urls.append(url)
+        return response
+
+    monkeypatch.setattr(script.urllib.request, "urlopen", urlopen)
+    with pytest.raises(script.ClusterError, match="SHA-256"):
+        script._download_manifest()
+    assert urls == [script.ARGOCD_URL]
+    assert response.sizes == [script.ARGOCD_MAX_BYTES]
 
 
 def test_another_argocd_manifest_is_refused():

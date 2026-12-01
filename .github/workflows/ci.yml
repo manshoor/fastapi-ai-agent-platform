@@ -18,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # One group per event: a manual run never queues behind, or replaces, a main push.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   # A main run may be publishing: let it finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -205,6 +206,30 @@ jobs:
               docker image rm "$REGISTRY/$image" > /dev/null
             done
           done
+      # A re-run pushes the same bytes again. A sha- tag that names another index is
+      # never moved: the script stops before pushing anything.
+      - name: Publish again, then refuse a moved tag
+        env:
+          APP: ${{ steps.publish.outputs.app }}
+          POSTGRES: ${{ steps.publish.outputs.postgres }}
+          SIMULATOR: ${{ steps.publish.outputs.simulator }}
+        run: |
+          .github/scripts/publish_images.sh "$REGISTRY" "$GITHUB_SHA" archives > again
+          printf 'app=%s\npostgres=%s\nsimulator=%s\n' "$APP" "$POSTGRES" "$SIMULATOR" | diff - again
+          app_tag="docker://$REGISTRY/fastapi-ai-agent-platform:sha-$GITHUB_SHA"
+          skopeo copy --quiet --all --preserve-digests --src-tls-verify=false --dest-tls-verify=false \
+            "docker://$REGISTRY/fastapi-ai-agent-platform-simulator@$SIMULATOR" "$app_tag"
+          puts() { docker logs registry 2>&1 | grep 'response completed' | grep -c 'http.request.method=PUT'; }
+          before=$(puts)
+          test "$before" -gt 0
+          if .github/scripts/publish_images.sh "$REGISTRY" "$GITHUB_SHA" archives 2> refused; then
+            echo "a moved tag was accepted"
+            exit 1
+          fi
+          cat refused
+          grep -q 'names another index' refused
+          test "$(puts)" = "$before"
+          test "$(skopeo inspect --raw --tls-verify=false "$app_tag" | sha256sum | cut -d ' ' -f 1)" = "${SIMULATOR#sha256:}"
       - name: Stop the registry
         if: always()
         run: docker rm --force --volumes registry
@@ -218,13 +243,13 @@ jobs:
     needs: [lint, test, ai-qa, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # packages for GHCR; the last three are the actions/attest README's list.
+    # packages for GHCR; id-token and attestations for actions/attest. It uses
+    # artifact-metadata only with push-to-registry, which is off, in an organization's repository.
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-      artifact-metadata: write
     env:
       REGISTRY: ghcr.io/manshoor
     steps:

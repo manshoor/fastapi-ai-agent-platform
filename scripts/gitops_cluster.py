@@ -275,6 +275,8 @@ def _pull(image: PinnedImage) -> str:
             command += ["--pull-timeout", f"{PULL_SECONDS}s", reference]
             try:
                 run(command, timeout=PULL_SECONDS + PULL_WAIT_SECONDS)
+                # Names and digests only, so the log shows what Argo CD runs.
+                print(f"pulled {reference}", flush=True)
                 return reference
             except ClusterError as error:
                 print(f"pull failed: {error}", flush=True)
