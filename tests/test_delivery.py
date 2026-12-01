@@ -886,6 +886,17 @@ def test_pull_requests_run_the_script_that_publishes():
     assert SCRIPT in _commands(_jobs()["publish-check"])
 
 
+def test_pull_requests_check_a_rerun_and_a_moved_tag():
+    (step,) = [
+        step
+        for step in _jobs()["publish-check"]["steps"]
+        if step.get("name") == "Publish again, then refuse a moved tag"
+    ]
+    # Run twice more: once unchanged, once after the app's tag was moved.
+    assert step["run"].count(SCRIPT) == 2
+    assert "names another index" in step["run"]
+
+
 def test_the_throwaway_registry_is_pinned_by_digest():
     assert re.search(
         r"\bregistry:[\w.]+@sha256:[0-9a-f]{64}\b", _commands(_jobs()["publish-check"])
