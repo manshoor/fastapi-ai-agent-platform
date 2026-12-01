@@ -208,10 +208,10 @@ Every `main` commit whose CI passes is published to GHCR (GitHub's registry) as 
 The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
-- `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms.
+- `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
 - `publish` (`main` pushes only) needs `lint`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
 
-Re-running a failed `publish` within a day reuses the saved images. After that, re-run all jobs: the images are rebuilt and tested again, so their digests change.
+A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The next `main` commit publishes normally.
 
 Check that an image came from this repository's `main` at a commit (needs `gh` signed in):
 

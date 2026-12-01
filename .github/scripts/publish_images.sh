@@ -8,7 +8,8 @@
 #                      +--> local folder: two manifests + one index --> registry :sha-<commit>
 #   images-arm64.tar --+
 #
-# Reads bytes only: it never builds or runs an image. Prints `<image>=<index digest>`
+# Reads bytes only: it never builds or runs an image, and never moves a `sha-` tag that
+# already names another index. Prints `<image>=<index digest>`
 # lines on stdout and progress on stderr.
 set -euo pipefail
 
@@ -106,6 +107,22 @@ for image in "${IMAGES[@]}"; do
   done
   jq -s --arg type "$INDEX_TYPE" '{schemaVersion: 2, mediaType: $type, manifests: .}' \
     "$work/$image.entries" > "$work/$image/manifest.json"
+done
+
+# A sha- tag names one index for good. Read all three tags before pushing any: a tag that
+# names another index stops the run with nothing pushed. Only a missing tag or repository
+# reads as "absent"; any other error stops the run too.
+for image in "${IMAGES[@]}"; do
+  tag="$prefix/$(repository_of "$image"):sha-$commit"
+  if skopeo inspect --raw --tls-verify="$tls_verify" "docker://$tag" \
+    > "$work/existing" 2> "$work/inspect-error"; then
+    if [[ "$(digest_of "$work/existing")" != "$(digest_of "$work/$image/manifest.json")" ]]; then
+      fail "$tag names another index; a sha- tag is never moved"
+    fi
+  elif ! grep -q "reading manifest sha-$commit in .*: manifest unknown" "$work/inspect-error"; then
+    cat "$work/inspect-error" >&2
+    fail "could not read $tag"
+  fi
 done
 
 # Push both platforms by digest and the index by tag, then read everything back.
