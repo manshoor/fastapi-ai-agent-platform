@@ -25,6 +25,9 @@ checker = _load("check_deploy")
 COMMIT = "a" * 40
 ARGOCD = "quay.io/argoproj/argocd:v3.6.1"
 REDIS = "public.ecr.aws/docker/library/redis:8.10.1-alpine"
+# Seconds of "Start the cluster" kept for kind and Argo CD's rollout when every pull
+# times out. Run 45934742967 took 67 s for the whole step, pulls included.
+START_RESERVE_SECONDS = 100
 # The shape of Argo CD's workloads: an image line, sometimes a policy line after it.
 MANIFEST = f"""\
 apiVersion: apps/v1
@@ -428,16 +431,24 @@ def test_argocd_images_are_pinned_by_digest():
     assert ARGOCD.rsplit(":", 1)[1] in script.ARGOCD_URL
 
 
-def test_the_pulls_fit_the_start_step():
+def test_the_pulls_fit_the_start_step(monkeypatch):
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "gitops.yml").read_text())
     (step,) = [
         s for s in workflow["jobs"]["cluster"]["steps"] if s.get("name") == "Start the cluster"
     ]
-    attempts = sum(len(image.sources) for image in script.ARGOCD_IMAGES.values())
-    attempts *= script.PULL_ATTEMPTS
-    worst = attempts * (script.PULL_SECONDS + script.PULL_WAIT_SECONDS)
-    # Half the step: the cluster and Argo CD's rollout need the rest.
-    assert worst <= step["timeout-minutes"] * 60 / 2
+    spent: list[float] = []
+
+    def time_out(command, stdin="", timeout=0):
+        spent.append(timeout)
+        raise script.ClusterError("timed out")
+
+    # The worst case: every pull runs to its time limit, with the sleeps between them.
+    monkeypatch.setattr(script, "run", time_out)
+    monkeypatch.setattr(script.time, "sleep", spent.append)
+    for image in script.ARGOCD_IMAGES.values():
+        with pytest.raises(script.ClusterError):
+            script._pull(image)
+    assert sum(spent) <= step["timeout-minutes"] * 60 - START_RESERVE_SECONDS
 
 
 def test_the_argocd_url_names_an_exact_version():
