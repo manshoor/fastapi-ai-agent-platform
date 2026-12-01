@@ -397,6 +397,16 @@ def test_argocd_is_not_applied_if_an_image_cannot_be_pulled(tools):
     assert not [stdin for _, stdin in tools.calls if "argocd-redis" in stdin]
 
 
+def test_each_pulled_reference_is_logged(tools, capsys):
+    script.up(None)
+    pulled = [line for line in capsys.readouterr().out.splitlines() if line.startswith("pulled")]
+    # Names and digests only.
+    assert pulled == [
+        f"pulled quay.io/argoproj/argocd@{_digest(ARGOCD)}",
+        f"pulled public.ecr.aws/docker/library/redis@{_digest(REDIS)}",
+    ]
+
+
 def test_each_pull_has_its_own_time_limit(tools):
     script.up(None)
     assert _pulls(tools)
