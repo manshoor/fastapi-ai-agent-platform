@@ -377,7 +377,8 @@ def test_a_failed_pull_is_retried_then_the_next_source_is_used(tools):
     tools.answers.append(("public.ecr.aws/docker/library/redis@", script.ClusterError("429")))
     script.up(None)
     redis = [line for line in _pulls(tools) if "redis" in line]
-    attempts = script.PULL_ATTEMPTS
+    # Two tries per source: a literal, so fewer tries fail here.
+    attempts = 2
     assert [line.split()[-1] for line in redis] == [
         f"public.ecr.aws/docker/library/redis@{_digest(REDIS)}"
     ] * attempts + [f"docker.io/library/redis@{_digest(REDIS)}"]
@@ -389,7 +390,7 @@ def test_argocd_is_not_applied_if_an_image_cannot_be_pulled(tools):
     with pytest.raises(script.ClusterError, match="could not be pulled"):
         script.up(None)
     sources = len(script.ARGOCD_IMAGES[ARGOCD].sources)
-    assert len(_pulls(tools)) == script.PULL_ATTEMPTS * sources
+    assert len(_pulls(tools)) == 2 * sources
     assert not [stdin for _, stdin in tools.calls if "argocd-redis" in stdin]
 
 
