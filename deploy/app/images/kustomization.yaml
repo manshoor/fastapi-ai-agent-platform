@@ -5,17 +5,17 @@ kind: Component
 images:
   - name: app
     newName: ghcr.io/manshoor/fastapi-ai-agent-platform
-    newTag: sha-ea13d072783a260db748c41e4657bc69158f5ec0
-    digest: sha256:87ef9338cf9ac047d67243be3ea3aae44c0521de5c25ae58ec10b46b14cdcb63
+    newTag: sha-3689291443952ebd4db1e84cb76c219f263d1386
+    digest: sha256:981e90f9d1dac22bd5d4ae97730f8fd051f122fa663606e8e9946d237a015f2c
   - name: migrate
     newName: ghcr.io/manshoor/fastapi-ai-agent-platform
-    newTag: sha-ea13d072783a260db748c41e4657bc69158f5ec0
-    digest: sha256:87ef9338cf9ac047d67243be3ea3aae44c0521de5c25ae58ec10b46b14cdcb63
+    newTag: sha-3689291443952ebd4db1e84cb76c219f263d1386
+    digest: sha256:981e90f9d1dac22bd5d4ae97730f8fd051f122fa663606e8e9946d237a015f2c
   - name: postgres
     newName: ghcr.io/manshoor/fastapi-ai-agent-platform-postgres
     newTag: sha-e36f4d0d9deac73b18dc2725fd73e71ccc79676a
     digest: sha256:a719495f45caf0f469ee569bc85badd03e5b73cc24c884ae8826e19d534539bb
   - name: simulator
     newName: ghcr.io/manshoor/fastapi-ai-agent-platform-simulator
-    newTag: sha-ea13d072783a260db748c41e4657bc69158f5ec0
-    digest: sha256:989b79fcda945bd09945505baaf493b30d321e508fa8edd0174dd45c9d1a94dd
+    newTag: sha-3689291443952ebd4db1e84cb76c219f263d1386
+    digest: sha256:242eda327c7f1f2331d13c5593050cbac425fd5932d0b09a84493962072a329f
