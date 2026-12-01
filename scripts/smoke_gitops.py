@@ -244,9 +244,16 @@ def _all_ready(pods: Mapping[str, bool]) -> bool:
 
 
 def pinned_digests() -> dict[str, str]:
-    """Workload -> the digest deploy/app/images/ pins for it."""
+    """Workload -> its digest: from deploy/app/images/, or check_deploy.py for the rest."""
     pins = checker.promote.parse_pins((checker.APP / checker.PINS).read_text())
-    return {name: pins[pin].digest for name, pin in checker.PIN_NAMES.items()}
+    digests = {name: pins[pin].digest for name, pin in checker.PIN_NAMES.items()}
+
+    # Images from outside this repository: the digests check_deploy.py fixes.
+    for name, image in checker.OUTSIDE_IMAGES.items():
+        match = IMAGE_ID.fullmatch(image)
+        _expect(match, f"{name}: no pinned digest")
+        digests[name] = match[1]
+    return digests
 
 
 def _pod_digests(name: str, pod: Mapping) -> set[str]:
