@@ -110,8 +110,14 @@ for image in "${IMAGES[@]}"; do
 done
 
 # A sha- tag names one index for good. Read all three tags before pushing any: a tag that
-# names another index stops the run with nothing pushed. Only a missing tag or repository
-# reads as "absent"; any other error stops the run too.
+# names another index stops the run with nothing pushed. Only "manifest unknown" (a missing
+# tag in an existing repository) reads as "absent"; any other error stops the run too. On
+# GHCR a package that does not exist yet answers 403 DENIED, so it stops the run as well.
+#
+# The archives are compressed again on every run. A re-run on a runner with another skopeo
+# or compression library can give other layer digests, so the tags pushed before name
+# another index and the run stops, leaving that commit partly published and unsigned. The
+# fix is a new commit on main.
 for image in "${IMAGES[@]}"; do
   tag="$prefix/$(repository_of "$image"):sha-$commit"
   if skopeo inspect --raw --tls-verify="$tls_verify" "docker://$tag" \

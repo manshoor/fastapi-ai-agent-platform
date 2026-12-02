@@ -43,6 +43,13 @@ SAVE_RUN = (
     'docker save --output "images-${{ matrix.arch }}.tar" '
     '"$APP_IMAGE" "$POSTGRES_IMAGE" "$SIMULATOR_IMAGE"'
 )
+# The image job's only build commands. Each context holds one Dockerfile in DOCKERFILES,
+# so a new Dockerfile cannot be built without changing this list.
+IMAGE_BUILDS = [
+    'docker build --pull "${labels[@]}" --target runtime --tag "$APP_IMAGE" .',
+    'docker build --pull "${labels[@]}" --target simulator --tag "$SIMULATOR_IMAGE" .',
+    'docker build --pull "${labels[@]}" --tag "$POSTGRES_IMAGE" docker/postgres',
+]
 BUILD_COMMAND = re.compile(
     r"\bdocker (image )?(build|buildx|builder|commit|tag|load|import|pull)\b"
     r"|\b(compose|\$COMPOSE|buildx) (build|bake|pull)\b|\$COMPOSE build\b|--build\b"
@@ -288,6 +295,13 @@ def rule_image_order(workflow: dict) -> None:
     (save,) = [step for step in steps if "docker save" in step.get("run", "")]
     assert save == {"name": "Save the tested images", "run": SAVE_RUN}
     builds = [i for i, step in enumerate(steps) if BUILD_COMMAND.search(step.get("run", ""))]
+    built = [
+        line.strip()
+        for step in steps
+        for line in step.get("run", "").splitlines()
+        if BUILD_COMMAND.search(line)
+    ]
+    assert built == IMAGE_BUILDS
     assert builds and max(builds) < steps.index(smoke) < steps.index(save)
     # Nothing runs between the save and the upload.
     assert _action(steps[steps.index(save) + 1]) == "actions/upload-artifact"
@@ -321,6 +335,7 @@ SMOKE = f"      - name: {SMOKE_STEP}\n"
 LOGIN = "      - name: Log in to GHCR\n"
 DISPATCH = "  workflow_dispatch:\n"
 PATTERN = "          pattern: images-*\n"
+BUILD = '          docker build --pull "${labels[@]}" --tag "$POSTGRES_IMAGE" docker/postgres\n'
 BAD_EDITS = [
     ("write-default", rule_read_only, "permissions:\n  contents: read", "permissions: write-all"),
     (
@@ -481,6 +496,9 @@ BAD_EDITS = [
     ("retag", rule_image_order, SAVE, '      - run: docker tag x "$APP_IMAGE"\n' + SAVE),
     ("compose-build", rule_image_order, SAVE, "      - run: $COMPOSE build\n" + SAVE),
     ("no-overlay", rule_image_order, " -f compose.image.yaml", ""),
+    ("new-dockerfile", rule_image_order, BUILD, BUILD + BUILD.replace("postgres", "x")),
+    ("other-file", rule_image_order, BUILD, BUILD.replace(" docker/", " --file x docker/")),
+    ("split-build", rule_image_order, BUILD, BUILD.replace(" docker/", " \\\n            docker/")),
     ("gate-if", rule_gates_cannot_be_skipped, "  lint:\n", "  lint:\n    if: false\n"),
     ("gate-step-if", rule_gates_cannot_be_skipped, LINT_RUN, LINT_RUN + "        if: false\n"),
     (
@@ -892,9 +910,15 @@ def test_pull_requests_check_a_rerun_and_a_moved_tag():
         for step in _jobs()["publish-check"]["steps"]
         if step.get("name") == "Publish again, then refuse a moved tag"
     ]
-    # Run twice more: once unchanged, once after the app's tag was moved.
-    assert step["run"].count(SCRIPT) == 2
-    assert "names another index" in step["run"]
+    run = step["run"]
+    # Run twice more: once unchanged, once after the simulator's tag was moved. It is
+    # pushed last, so a tag check inside the push loop would push the other two first.
+    assert run.count(SCRIPT) == 2
+    assert "names another index" in run
+    assert 'moved="docker://$REGISTRY/fastapi-ai-agent-platform-simulator:sha-$GITHUB_SHA"' in run
+    assert 'test "$(index_of fastapi-ai-agent-platform)" = "${APP#sha256:}"' in run
+    assert 'test "$(index_of fastapi-ai-agent-platform-postgres)" = "${POSTGRES#sha256:}"' in run
+    assert 'test "$(index_of fastapi-ai-agent-platform-simulator)" = "${APP#sha256:}"' in run
 
 
 def test_the_throwaway_registry_is_pinned_by_digest():
@@ -909,36 +933,96 @@ DOCKERFILES = ("Dockerfile", "docker/postgres/Dockerfile")
 FROM_LINE = re.compile(r"FROM (?P<image>\S+)( AS (?P<stage>\S+))?")
 # <name>:<version>@<index digest>: the tag says which release, the digest fixes the bytes.
 DIGEST_IMAGE = re.compile(r"[\w.-]+(/[\w.-]+)*:[\w.-]+@sha256:[0-9a-f]{64}")
+# Example: "# uv 0.13.6, released 2026-10-27; this index built 2026-10-27."
+VERSION_COMMENT = re.compile(r"# \S.*; this index built \d{4}-\d{2}-\d{2}\.")
+SYNTAX_LINE = re.compile(r"#\s*syntax\s*=\s*(?P<image>\S*)\s*", re.IGNORECASE)
+# `--from=` on COPY and `from=` inside `RUN --mount=...`.
+FROM_OPTION = re.compile(r"(?:--|,|=)from=([^,\s]+)", re.IGNORECASE)
+BUILD_FILE_NAMES = ("dockerfile", "containerfile")
+
+
+def _dockerfiles(root: Path) -> set[str]:
+    return {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if any(word in path.name.lower() for word in BUILD_FILE_NAMES)
+        and path.is_file()
+        and not any(part.startswith(".") for part in path.relative_to(root).parts)
+    }
 
 
 def test_every_dockerfile_is_checked():
-    found = {
-        path.relative_to(ROOT).as_posix()
-        for path in ROOT.rglob("Dockerfile*")
-        if not any(part.startswith(".") for part in path.relative_to(ROOT).parts)
-    }
-    assert found == set(DOCKERFILES)
+    assert _dockerfiles(ROOT) == set(DOCKERFILES)
 
 
-@pytest.mark.parametrize("name", DOCKERFILES)
-def test_every_base_image_is_pinned_by_digest(name):
-    lines = (ROOT / name).read_text().splitlines()
+@pytest.mark.parametrize("name", ["Containerfile", "x.Dockerfile", "docker/x/dockerfile"])
+def test_a_dockerfile_by_another_name_is_found(tmp_path, name):
+    (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / name).write_text("FROM scratch\n")
+    assert _dockerfiles(tmp_path) == {name}
+
+
+def _check_base_images(text: str) -> None:
+    lines = text.splitlines()
     stages = set()
     for number, line in enumerate(lines):
+        # A syntax directive names the image that parses this file.
+        syntax = SYNTAX_LINE.fullmatch(line)
+        if syntax:
+            assert DIGEST_IMAGE.fullmatch(syntax["image"]), line
+            continue
         if not re.match(r"\s*FROM\b", line, re.IGNORECASE):
             continue
         match = FROM_LINE.fullmatch(line)
         assert match, line
         if match["image"] not in stages:
             assert DIGEST_IMAGE.fullmatch(match["image"]), line
-            # The comment above names the release and the build date.
-            assert lines[number - 1].startswith("# "), line
+            # The line directly above names the release and the build date.
+            assert number > 0 and VERSION_COMMENT.fullmatch(lines[number - 1]), line
         if match["stage"]:
             stages.add(match["stage"])
-    # Copying from an image instead of a stage would skip the pin.
+    # Copying or mounting from an image instead of a stage would skip the pin.
     for line in lines:
-        for source in re.findall(r"--from=(\S+)", line):
+        for source in FROM_OPTION.findall(line):
             assert source in stages, line
+
+
+@pytest.mark.parametrize("name", DOCKERFILES)
+def test_every_base_image_is_pinned_by_digest(name):
+    _check_base_images((ROOT / name).read_text())
+
+
+UV_COMMENT = "# uv 0.13.6, released 2026-10-27; this index built 2026-10-27.\n"
+UV_COPY = "COPY --from=uv /uv /uvx /usr/local/bin/\n"
+SYNTAX_DIGEST = "sha256:" + "0" * 64
+DOCKERFILE_EDITS = [
+    ("mount-image", UV_COPY, UV_COPY + "RUN --mount=type=bind,from=alpine:3.20,target=/x true\n"),
+    ("mount-first", UV_COPY, UV_COPY + "RUN --mount=from=alpine:3.20,target=/x true\n"),
+    ("syntax", UV_COMMENT, "# syntax=docker/dockerfile:1\n" + UV_COMMENT),
+    ("syntax-spaced", UV_COMMENT, "#  Syntax = docker/dockerfile:1.10\n" + UV_COMMENT),
+    ("any-comment", UV_COMMENT, "# see below\n"),
+    ("comment-two-up", UV_COMMENT, UV_COMMENT + "# see below\n"),
+    ("first-line", UV_COMMENT, ""),
+]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [edit[1:] for edit in DOCKERFILE_EDITS],
+    ids=[edit[0] for edit in DOCKERFILE_EDITS],
+)
+def test_a_bad_dockerfile_edit_is_rejected(old, new):
+    text = (ROOT / "Dockerfile").read_text()
+    assert old in text
+    # A trailing comment must not stand in for a missing one above line 1.
+    edited = text.replace(old, new, 1) + UV_COMMENT
+    with pytest.raises(AssertionError):
+        _check_base_images(edited)
+
+
+def test_a_pinned_syntax_line_is_accepted():
+    text = (ROOT / "Dockerfile").read_text()
+    _check_base_images(f"# syntax=docker/dockerfile:1.10.0@{SYNTAX_DIGEST}\n" + text)
 
 
 # Image build
