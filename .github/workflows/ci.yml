@@ -207,7 +207,9 @@ jobs:
             done
           done
       # A re-run pushes the same bytes again. A sha- tag that names another index is
-      # never moved: the script stops before pushing anything.
+      # never moved: the script stops before pushing anything. The moved tag is the
+      # simulator's, pushed last, so a tag check inside the push loop would push the
+      # other two first and the PUT count would change.
       - name: Publish again, then refuse a moved tag
         env:
           APP: ${{ steps.publish.outputs.app }}
@@ -216,10 +218,14 @@ jobs:
         run: |
           .github/scripts/publish_images.sh "$REGISTRY" "$GITHUB_SHA" archives > again
           printf 'app=%s\npostgres=%s\nsimulator=%s\n' "$APP" "$POSTGRES" "$SIMULATOR" | diff - again
-          app_tag="docker://$REGISTRY/fastapi-ai-agent-platform:sha-$GITHUB_SHA"
+          moved="docker://$REGISTRY/fastapi-ai-agent-platform-simulator:sha-$GITHUB_SHA"
           skopeo copy --quiet --all --preserve-digests --src-tls-verify=false --dest-tls-verify=false \
-            "docker://$REGISTRY/fastapi-ai-agent-platform-simulator@$SIMULATOR" "$app_tag"
+            "docker://$REGISTRY/fastapi-ai-agent-platform@$APP" "$moved"
           puts() { docker logs registry 2>&1 | grep 'response completed' | grep -c 'http.request.method=PUT'; }
+          index_of() {
+            skopeo inspect --raw --tls-verify=false "docker://$REGISTRY/$1:sha-$GITHUB_SHA" |
+              sha256sum | cut -d ' ' -f 1
+          }
           before=$(puts)
           test "$before" -gt 0
           if .github/scripts/publish_images.sh "$REGISTRY" "$GITHUB_SHA" archives 2> refused; then
@@ -229,7 +235,9 @@ jobs:
           cat refused
           grep -q 'names another index' refused
           test "$(puts)" = "$before"
-          test "$(skopeo inspect --raw --tls-verify=false "$app_tag" | sha256sum | cut -d ' ' -f 1)" = "${SIMULATOR#sha256:}"
+          test "$(index_of fastapi-ai-agent-platform)" = "${APP#sha256:}"
+          test "$(index_of fastapi-ai-agent-platform-postgres)" = "${POSTGRES#sha256:}"
+          test "$(index_of fastapi-ai-agent-platform-simulator)" = "${APP#sha256:}"
       - name: Stop the registry
         if: always()
         run: docker rm --force --volumes registry
