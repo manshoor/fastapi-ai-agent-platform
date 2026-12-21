@@ -1,11 +1,17 @@
 import re
 from collections.abc import Mapping
+from enum import StrEnum
 from typing import Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
+
+
+class RegistrationMode(StrEnum):
+    OPEN = "open"
+    INVITE = "invite"
 
 
 class DatabaseSettings(BaseSettings):
@@ -76,6 +82,11 @@ class Settings(DatabaseSettings):
     # the account answers 429 until the oldest failure leaves the window.
     auth_password_failure_limit: int = Field(default=10, ge=1, le=1000)
     auth_password_failure_window_seconds: float = Field(default=900, gt=0, le=86400)
+    # invite: registration needs an unused code from `python -m app.admin invite create`.
+    auth_registration_mode: RegistrationMode = RegistrationMode.OPEN
+    # Counted from login; a refresh never extends it.
+    auth_refresh_token_ttl_seconds: int = Field(default=2_592_000, ge=1, le=31_536_000)
+    item_owner_limit: int = Field(default=10_000, ge=1, le=1_000_000)
     jwt_issuer: str = Field(default="fastapi-crud", min_length=1)
     jwt_audience: str = Field(default="fastapi-crud-api", min_length=1)
     ai_enabled: bool = False

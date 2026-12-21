@@ -59,7 +59,7 @@ async def test_registration_login_and_persisted_argon2_hash(
     )
     assert login.status_code == 200
     token = login.json()
-    assert set(token) == {"access_token", "token_type", "expires_in"}
+    assert set(token) == {"access_token", "token_type", "expires_in", "refresh_token"}
     assert token["token_type"] == "bearer"
     assert token["expires_in"] == settings.auth_token_ttl_seconds
     assert password not in login.text
