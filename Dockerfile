@@ -48,6 +48,9 @@ COPY --chown=app:app compose.ai.langfuse.yaml ./
 COPY --chown=app:app .github ./.github
 COPY --chown=app:app Dockerfile ./
 COPY --chown=app:app docker/postgres/Dockerfile ./docker/postgres/
+# Read by the production stack tests.
+COPY --chown=app:app compose.prod.yaml ./
+COPY --chown=app:app docker/edge ./docker/edge
 # Read by the GitOps script tests.
 COPY --chown=app:app deploy ./deploy
 RUN uv sync --locked --no-editable \
