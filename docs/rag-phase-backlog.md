@@ -1,0 +1,111 @@
+# RAG phase backlog
+
+Known faults in RAG and the assistant, most serious first. Line numbers are from commit
+`86049d5`.
+
+**Findings 1 and 2 must be fixed before `RAG_ENABLED` is turned on in production.**
+
+The launch setup has RAG and the assistant off.
+
+"Reproduced" means the fault was run on a local stack with the provider simulator.
+"Read only" means it comes from reading the code.
+
+## Must fix before RAG is on
+
+### 1. Paid ingestion has no limit
+
+- Where: `app/rag/documents.py:90-101,152-156`
+- Case: the limits count only documents that exist now. Deleting a document frees its place,
+  so one account can keep uploading and pay nothing while every upload costs provider calls.
+  Updating a document's content also embeds it again.
+- Fix: a 24-hour chunk budget per owner and for everyone, stored where a delete cannot
+  reduce it.
+- Status: reproduced for upload and delete. Read only for updates.
+
+### 2. Queries and turns have no daily limit
+
+- Where: `app/rag/pipeline.py:221`, `app/assistant/turns.py:244`
+- Case: the only limit is 10 per minute. That allows one account 14,400 queries a day, or
+  14,400 assistant turns of up to 4 model calls each.
+- Fix: daily limits per owner and for everyone.
+- Status: read only.
+
+## Should fix
+
+### 3. A removed building manager can still read and delete building documents
+
+- Where: `app/rag/documents.py:444` (delete lacks the check that update has at `:353`)
+- Case: after the manager membership is removed, the old manager can still read the
+  document and its graph, and can delete it. Residents then lose it. No route removes a
+  manager today.
+- Fix: graph read and delete of a building document need a current manager of that
+  building. Let any current manager do it, not only the uploader.
+- Status: reproduced.
+
+### 4. A document claim can still report an action
+
+Two related gaps. Word lists close them only partly.
+
+- Where: `app/assistant/turns.py`, `_DONE_WORDS` and `_ACTION_WORDS`
+- Case: a reply built from a building document can say something was done, in words the
+  list does not hold. A request for a change, in words the other list does not hold, gets
+  no "no action runs" notice.
+- Known misses: "the room is cooler than before" (claim passes); "Can you book the gym?"
+  and "bring it down a bit" (no notice).
+- Fix: none chosen. More words narrow the gaps but do not close them.
+- Status: read only.
+
+### 5. Deleting an account can deadlock with the authenticator check
+
+Account deletion is not on `main` yet. This applies when it lands.
+
+- Where: `app/assistant/step_up.py:117-119` and `verify` / `activate`
+- Case: the code check locks the authenticator row, then writes a failure row that needs the
+  user row. Account deletion locks the user row, then removes the authenticator row. If both
+  run at once for one user, each waits for the other and the database cancels one.
+- Fix: the code check locks the user row (`FOR KEY SHARE`) before the authenticator row.
+- Status: read only.
+
+### 6. A few accounts can block all uploads
+
+- Where: `app/rag/documents.py:93`
+- Case: 100 unfinished uploads in total stop uploads for everyone, and each account may hold
+  5. So 20 accounts fill it. Invite-only sign-up makes this less likely.
+- Fix: the budget in finding 1, or a lower share per owner.
+- Status: read only.
+
+## Later
+
+### 7. One unreadable note breaks the memory list
+
+- Where: `app/assistant/memory.py:319-324`
+- Case: one note that cannot be decrypted makes `GET /api/v1/assistant/memories` return 500.
+  The code says this is intended (`:298`). But a changed `ASSISTANT_MEMORY_KEY` then breaks
+  the list for every user with notes, and they can only delete all of them.
+- Fix, if wanted: skip the note and log it, as recall does.
+- Status: reproduced.
+
+### 8. Vector search may miss a small owner's text in a large table
+
+- Where: `app/rag/retrieval.py:498-500`
+- Case: the index scan has a row limit. If other owners' text is closer to the question, the
+  scan may stop before it reaches this owner's text, and the answer is `no_context`.
+- Fix: check the query plan on seeded data first.
+- Status: read only. Not reproduced.
+
+### 9. Hidden routes show that they exist
+
+- Where: `app/rag/router.py:220,227`, `app/assistant/router.py:178,185`
+- Case: with the flag off, these routes should answer 404. A request body that is not valid
+  JSON gets 422 instead, because the body is read before the flag check. No data is read,
+  written or echoed. This affects the launch setup too.
+- Fix: return 404 for these paths at the edge proxy, or check the flag before reading the
+  body.
+- Status: reproduced.
+
+### 10. Prompt `assistant-v7` has no paid evaluation
+
+- Where: `README.md`, assistant evaluation notes
+- Case: the current assistant prompt has only run against the simulator, so its answer
+  quality with a real model is not measured.
+- Fix: run `scripts/evaluate_assistant.py` with paid requests allowed, and record the score.
