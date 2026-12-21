@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-This is an async FastAPI application with built-in accounts and user-owned item CRUD, PostgreSQL persistence, and disposable Redis detail caching. The supported deployment is local Docker Compose, using the explicitly chosen PostgreSQL 19 prerelease (`postgres:19rc1-bookworm`); `deploy/` is a GitOps demo proven only in a throwaway CI cluster (see README "GitOps demo"). The 15,000–30,000 concurrent-user goal is a measurement target, not demonstrated capacity or an RPS promise. See [README.md](README.md) for API usage, operational caveats, and the full load-testing recipe.
+This is an async FastAPI application with built-in accounts and user-owned item CRUD, PostgreSQL persistence, and disposable Redis detail caching. The supported deployment is local Docker Compose, using PostgreSQL 19.0 (`postgres:19.0-bookworm`); `deploy/` is a GitOps demo proven only in a throwaway CI cluster (see README "GitOps demo"). The 15,000–30,000 concurrent-user goal is a measurement target, not demonstrated capacity or an RPS promise. See [README.md](README.md) for API usage, operational caveats, and the full load-testing recipe.
 
 ## Architecture & Data Flow
 
@@ -26,7 +26,7 @@ This is an async FastAPI application with built-in accounts and user-owned item 
 
 - `app/`: feature routers use direct SQLAlchemy statements; `security.py`, `cache.py`, and `db.py` own their respective boundaries. Extend these patterns rather than introducing a generic repository/service framework.
 - `migrations/`: explicit Alembic schema history and async migration setup with `NullPool`. Change models and add a migration together; never use runtime `create_all()` or migrate inside API workers.
-- `docker/postgres/`: PostgreSQL 19 rc1 image with pgvector 0.8.7; every Compose `db` service builds it (and the connector fake `source-db`). Migration `0003` creates the `vector` extension.
+- `docker/postgres/`: PostgreSQL 19.0 image with pgvector 0.8.7, downloaded from the PGDG archive with a pinned SHA-256 per architecture; every Compose `db` service builds it (and the connector fake `source-db`). Migration `0003` creates the `vector` extension.
 - `docker/sqs/` and `docker/connectors/`: ElasticMQ queue config, the fake source database seed and the example connector file. Their credentials are local-fake literals; real sources need a private env file and an egress overlay.
 - `tests/`: real PostgreSQL/Redis integration regressions; `tests/load/locustfile.py` is a separate concurrent-user harness, not a correctness-suite substitute.
 - `compose.bench.yaml` and `scripts/benchmark_smoke.py`: standalone, fresh-project benchmark with private credentials/volumes, no database/Redis host ports, and API port 8001. Defaults to the 20-user smoke; explicit `--scenario 1000` or `--scenario 2500` selects only that fixed tier after authorisation. Other tiers/arbitrary counts are rejected. The runner validates destinations before seeding, stops only its own containers, preserves artifacts/data, and never escalates load automatically. Do not merge it with normal Compose or use normal data.
