@@ -1,11 +1,12 @@
-# Lint, the PostgreSQL/Redis suite with a schema drift check, the
+# Lint, a vulnerability audit of the locked runtime packages, the PostgreSQL/Redis suite
+# with a schema drift check, the
 # Kafka/provider-simulator/collector suite, and image build, smoke and publish.
 # No stored secrets are used: credentials are literal test-only values from the
 # compose files, per-run random values, or the run's own token (publish only).
 #
-#   lint  test  ai-qa  image (amd64, arm64) --archives--> publish-check (PR only)
-#     \     |     |     /
-#      +--- publish ---+   main pushes only: GHCR plus a signed build record
+#   lint  audit  test  ai-qa  image (amd64, arm64) --archives--> publish-check (PR only)
+#     \     |      |     |     /
+#      +----+- publish ---+---+   main pushes only: GHCR plus a signed build record
 name: CI
 
 on:
@@ -38,6 +39,22 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
+
+  # Fails on a known vulnerability in a package the runtime image installs, and also when
+  # OSV cannot be asked: a re-run is the way past an outage. See README "Dependency audit".
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+      - run: uv python install 3.13
+      - run: uv export --locked --no-dev --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/runtime.txt"
+      - run: uv run --no-project --python 3.13 python scripts/audit_dependencies.py "$RUNNER_TEMP/runtime.txt"
 
   test:
     runs-on: ubuntu-24.04
@@ -248,7 +265,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'manshoor/fastapi-ai-agent-platform'
-    needs: [lint, test, ai-qa, image]
+    needs: [lint, audit, test, ai-qa, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # packages for GHCR; id-token and attestations for actions/attest. It uses

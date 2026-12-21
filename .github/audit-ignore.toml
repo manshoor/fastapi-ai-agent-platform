@@ -1,0 +1,28 @@
+# Findings the dependency audit may hide, each until its review date (the last day it
+# counts). After that the audit fails again: upgrade, or check the reason and move the date.
+# orjson comes in through langsmith and langgraph-sdk. LangSmith uses it to send traces,
+# which no deployment here turns on; langgraph-sdk is a client this app never uses.
+
+[[ignore]]
+id = "PYSEC-2026-4403"
+package = "orjson"
+reason = "orjson.loads can swap JSON keys. No fixed release. No app code calls it: both suites, traced, showed calls only from the LangSmith eval script and tests."
+review_by = 2027-01-21
+
+[[ignore]]
+id = "PYSEC-2026-4404"
+package = "orjson"
+reason = "orjson.dumps heap overflow. No fixed release. No app code calls it: both suites, traced, showed calls only from the LangSmith eval script and tests."
+review_by = 2027-01-21
+
+[[ignore]]
+id = "PYSEC-2026-4405"
+package = "orjson"
+reason = "orjson.loads use-after-free on a released memoryview. No fixed release. No app code calls it: both suites, traced, showed calls only from the LangSmith eval script and tests."
+review_by = 2027-01-21
+
+[[ignore]]
+id = "PYSEC-2026-4406"
+package = "orjson"
+reason = "orjson.dumps heap overflow on nested arrays. No fixed release. No app code calls it: both suites, traced, showed calls only from the LangSmith eval script and tests."
+review_by = 2027-01-21
