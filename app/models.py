@@ -77,6 +77,24 @@ class AIAdmission(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
+class AIUsage(Base):
+    """One accepted rewrite. Deleting the account keeps the row for the global limit."""
+
+    __tablename__ = "ai_usage"
+    __table_args__ = (
+        Index("ix_ai_usage_created_at", "created_at"),
+        Index("ix_ai_usage_owner_created", "owner_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID | None] = mapped_column(
+        PostgreSQLUUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class AIJob(Base):
     __tablename__ = "ai_jobs"
 

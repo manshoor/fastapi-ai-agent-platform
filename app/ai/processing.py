@@ -14,11 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.config import AISettings
 from app.ai.contracts import TERMINAL_STATES, RewriteEvent
+from app.ai.failures import Stage, log_failure
 from app.ai.provider import Generation, ProviderFailure
-from app.models import AIJob, AIOutbox
+from app.models import AIJob, AIOutbox, AIUsage
 from app.telemetry import Telemetry
 
 SessionFactory = async_sessionmaker[AsyncSession]
+# Far past the 24-hour limit window, so a row is never pruned while it still counts.
+USAGE_RETENTION = timedelta(days=30)
 
 
 class Rewriter(Protocol):
@@ -371,6 +374,7 @@ async def process_event(
                     lease.title, lease.description, lease.instruction
                 )
             except ProviderFailure as failure:
+                log_failure(Stage.PROVIDER, failure)
                 with persist_span:
                     committed = await finish_failure(
                         session_factory=session_factory,
@@ -532,3 +536,19 @@ async def maintain_jobs(
         if telemetry is not None:
             telemetry.observe("ai.queue.depth", queue_depth)
         return len(jobs)
+
+
+async def prune_usage(*, session_factory: SessionFactory, batch_size: int = 100) -> int:
+    """Delete one bounded batch of usage rows too old to count against a limit."""
+    old = (
+        select(AIUsage.id)
+        .where(AIUsage.created_at <= func.clock_timestamp() - USAGE_RETENTION)
+        .limit(batch_size)
+        .with_for_update(skip_locked=True)
+    )
+    async with session_factory() as session:
+        result = await session.execute(
+            delete(AIUsage).where(AIUsage.id.in_(old)).execution_options(synchronize_session=False)
+        )
+        await session.commit()
+        return result.rowcount
