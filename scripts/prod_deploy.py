@@ -1,0 +1,408 @@
+"""Deploy a released commit to this server, or move the app back.
+
+    sudo python3 scripts/prod_deploy.py deploy <commit> [--postgres]
+    sudo python3 scripts/prod_deploy.py rollback <commit>
+
+deploy    needs a clean checkout of the commit, so the Compose file matches the images.
+
+    check --> verify signatures --> pull --> release-check --> back up --> migrate
+          --> stop edge --> start app --> probe sign-up --> start edge --> smoke --> record
+
+          A failure before the migration changes nothing. After it, the previous app is
+          started again. If that fails too, or there is none, the site is taken offline.
+
+rollback  moves only the app. The database and its schema are never moved back.
+
+<state>/release.env records what runs; `migrate` is pinned apart from the app, so after a
+rollback it stays ahead. Nothing is built here and no registry or GitHub login is needed.
+
+Standard library only: it runs on the server's own Python.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+# The first commit allowed to run in production: the one that has invite-only sign-up, the
+# item cap and the daily rewrite limits. Empty refuses every deploy and rollback.
+FIRST_RELEASE = ""
+
+ROOT = Path(__file__).resolve().parents[1]
+STACK = ROOT / "compose.prod.yaml"
+CONFIG_DIR = Path("/etc/fastapi")
+REPOSITORY = "manshoor/fastapi-ai-agent-platform"
+IMAGE = f"ghcr.io/{REPOSITORY}"
+POSTGRES_IMAGE = f"{IMAGE}-postgres"
+WORKFLOW = f"{REPOSITORY}/.github/workflows/ci.yml"
+ATTESTATIONS = f"https://api.github.com/repos/{REPOSITORY}/attestations/"
+APP_SERVICES = ("api", "worker", "dispatcher", "mailer")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
+MIN_ENGINE = (25, 0)
+MIN_COMPOSE = (2, 30)
+MIN_FREE_BYTES = 5 * 1024**3
+KEPT_BACKUPS = 5
+PRIVATE_DIR = 0o700
+PRIVATE_FILE = 0o600
+
+# (command, file for its stdout) -> (exit code, stdout)
+_Runner = Callable[..., tuple[int, str]]
+_Fetcher = Callable[[str], bytes]
+
+# Runs inside the new api container while the edge is down.
+SIGNUP_PROBE = """\
+import json, sys, urllib.error, urllib.request, uuid
+
+account = {"email": f"probe-{uuid.uuid4().hex}@example.com", "password": uuid.uuid4().hex}
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/api/v1/auth/register",
+    json.dumps(account).encode(),
+    {"content-type": "application/json"},
+)
+try:
+    urllib.request.urlopen(request, timeout=10)
+except urllib.error.HTTPError as error:
+    if error.code == 403 and json.load(error).get("detail") == "Invalid invite":
+        sys.exit(0)
+    sys.exit(f"sign-up without an invite answered {error.code}")
+sys.exit("sign-up is open: an account was made without an invite")
+"""
+
+
+class DeployError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Pin:
+    commit: str
+    image: str
+
+
+@dataclass(frozen=True)
+class _Release:
+    app: _Pin
+    migrate: _Pin
+    postgres: _Pin
+
+
+def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
+    """stderr goes to the terminal; stdout is returned, or written to a private file."""
+    try:
+        if output is None:
+            done = subprocess.run(
+                command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True
+            )
+            return done.returncode, done.stdout
+        handle = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
+        with os.fdopen(handle, "wb") as file:
+            done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=file)
+        return done.returncode, ""
+    except OSError as error:
+        raise DeployError(f"cannot run {command[0]}: {error.strerror}") from None
+
+
+def _fetch(url: str) -> bytes:
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json", "User-Agent": "prod-deploy"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def _read_env(path: Path) -> dict[str, str]:
+    lines = path.read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+
+
+def _read_release(path: Path) -> _Release | None:
+    if not path.exists():
+        return None
+    values = _read_env(path)
+    try:
+        pins = {
+            name: _Pin(values[f"{name.upper()}_COMMIT"], values[f"{name.upper()}_IMAGE"])
+            for name in ("app", "migrate", "postgres")
+        }
+    except KeyError:
+        raise DeployError(f"{path} is incomplete; restore it from your records") from None
+    return _Release(**pins)
+
+
+def _write_release(path: Path, release: _Release) -> None:
+    lines = ["# Written by scripts/prod_deploy.py. Do not edit by hand."]
+    for name in ("app", "migrate", "postgres"):
+        pin: _Pin = getattr(release, name)
+        lines += [f"{name.upper()}_COMMIT={pin.commit}", f"{name.upper()}_IMAGE={pin.image}"]
+    # Renamed into place: a reader sees the old file or the new one.
+    scratch = path.with_name(path.name + ".tmp")
+    scratch.write_text("\n".join(lines) + "\n")
+    scratch.replace(path)
+
+
+class _Deployer:
+    def __init__(self, config: Path, run: _Runner, fetch: _Fetcher, first_release: str) -> None:
+        self.run, self.fetch, self.first_release = run, fetch, first_release
+        self.config = config
+        try:
+            env = _read_env(config / "prod.env")
+            self.domain, self.state = env["DOMAIN"], Path(env["PROD_STATE_DIR"])
+        except (OSError, KeyError):
+            raise DeployError("prod.env not found: run scripts/init_prod_env.py first") from None
+        self.current = self.state / "release.env"
+        self.candidate = self.state / "release.next.env"
+
+    # Commands
+
+    def _ok(self, command: list[str], output: Path | None = None) -> str:
+        code, text = self.run(command, output)
+        if code:
+            # Compose commands carry long paths: name the last few words.
+            raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
+        return text
+
+    def _compose(self, release: Path, *arguments: str) -> str:
+        command = ["docker", "compose", "--env-file", str(self.config / "prod.env")]
+        command += ["--env-file", str(release), "-f", str(STACK), *arguments]
+        return self._ok(command)
+
+    def _is_ancestor(self, older: str, newer: str) -> bool:
+        return self.run(["git", "merge-base", "--is-ancestor", older, newer])[0] == 0
+
+    # Checks
+
+    def _check_host(self) -> None:
+        for name, command, minimum in (
+            ("Docker Engine", ["docker", "version", "--format", "{{.Server.Version}}"], MIN_ENGINE),
+            ("Docker Compose", ["docker", "compose", "version", "--short"], MIN_COMPOSE),
+        ):
+            found = re.match(r"v?(\d+)\.(\d+)", self._ok(command).strip())
+            if not found or (int(found[1]), int(found[2])) < minimum:
+                raise DeployError(f"{name} {minimum[0]}.{minimum[1]} or newer is needed")
+        if shutil.disk_usage(self.state).free < MIN_FREE_BYTES:
+            raise DeployError("less than 5 GiB free for images and backups")
+        for name in ("prod.env", "openai.env", "mail.env"):
+            path = self.config / name
+            if not path.is_file() or stat.S_IMODE(path.stat().st_mode) != PRIVATE_FILE:
+                raise DeployError(f"{path} must exist with mode 600")
+        self._check_certificate()
+        if not _read_env(self.config / "openai.env").get("OPENAI_API_KEY"):
+            raise DeployError("add OPENAI_API_KEY to openai.env")
+        if not _read_env(self.config / "mail.env"):
+            raise DeployError("add the SMTP settings to mail.env")
+
+    def _check_certificate(self) -> None:
+        """The smoke test at the end needs a real certificate: find out before changing."""
+        certificate = str(self.state / "tls" / "fullchain.pem")
+        command = ["openssl", "x509", "-noout", "-in", certificate]
+        # The issuer first: the one-day placeholder would also fail the expiry check.
+        if "placeholder" in self._ok([*command, "-issuer"]):
+            raise DeployError("no certificate yet: run scripts/prod_certs.py issue first")
+        if self.run([*command, "-checkend", "86400"])[0]:
+            raise DeployError("the certificate ends within a day: run scripts/prod_certs.py renew")
+
+    def _check_commit(self, commit: str) -> None:
+        if not self.first_release:
+            raise DeployError("no first release is set in this script, so nothing may run yet")
+        self._ok(["git", "fetch", "--quiet", "origin", "main"])
+        if not self._is_ancestor(commit, "origin/main"):
+            raise DeployError("the commit is not on main")
+        if not self._is_ancestor(self.first_release, commit):
+            raise DeployError("the commit is older than the first release allowed to run")
+
+    def _check_checkout(self, commit: str) -> None:
+        if self._ok(["git", "rev-parse", "HEAD"]).strip() != commit:
+            raise DeployError("check out the commit first: git checkout --detach <commit>")
+        if self._ok(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
+            raise DeployError("the checkout has local changes")
+
+    # Images
+
+    def _verified(self, image: str, commit: str) -> _Pin:
+        """The digest tagged for this commit, proven to be built from it by CI on main."""
+        inspect = ["docker", "buildx", "imagetools", "inspect", f"{image}:sha-{commit}"]
+        digest = self._ok([*inspect, "--format", "{{.Manifest.Digest}}"]).strip()
+        if not DIGEST.fullmatch(digest):
+            raise DeployError(f"no digest for {image}:sha-{commit}")
+        try:
+            records = json.loads(self.fetch(ATTESTATIONS + digest))["attestations"]
+            bundles = [record["bundle"] for record in records if record["bundle"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise DeployError(f"cannot read the signed build record of {image}") from None
+        if not bundles:
+            raise DeployError(f"no signed build record for {image}@{digest}")
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as file:
+            file.write("".join(json.dumps(bundle) + "\n" for bundle in bundles))
+            file.flush()
+            command = ["gh", "attestation", "verify", f"oci://{image}@{digest}"]
+            command += ["--repo", REPOSITORY, "--bundle", file.name]
+            command += ["--signer-workflow", WORKFLOW, "--source-ref", "refs/heads/main"]
+            command += ["--source-digest", commit, "--deny-self-hosted-runners"]
+            self._ok(command)
+        return _Pin(commit, f"{image}@{digest}")
+
+    def _prepare(self, release: _Release) -> None:
+        """Pull the candidate and check the app knows every protective setting."""
+        _write_release(self.candidate, release)
+        self._compose(self.candidate, "--profile", "ops", "pull", "--quiet")
+        self._compose(self.candidate, "run", "--rm", "--no-deps", "release-check")
+
+    # Changes
+
+    def _up(self, release: Path, *arguments: str) -> None:
+        # Always --no-deps: an old image cannot run `alembic upgrade` on a newer schema.
+        self._compose(release, "up", "--wait", "--detach", *arguments)
+
+    def _back_up(self, release: Path, commit: str) -> None:
+        self._up(release, "--no-deps", "db")
+        folder = self.state / "backups"
+        folder.mkdir(mode=PRIVATE_DIR, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+        target = folder / f"before-{stamp}-{commit[:12]}.dump"
+        command = ["docker", "compose", "--env-file", str(self.config / "prod.env")]
+        command += ["--env-file", str(release), "-f", str(STACK)]
+        command += ["exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app"]
+        # Private before the first byte: it holds every account.
+        target.touch(mode=PRIVATE_FILE)
+        try:
+            self._ok(command, target)
+            if not target.stat().st_size:
+                raise DeployError("the backup is empty")
+        except DeployError:
+            target.unlink(missing_ok=True)
+            raise
+        for old in sorted(folder.glob("before-*.dump"))[:-KEPT_BACKUPS]:
+            old.unlink()
+
+    def _serve(self, release: Path) -> None:
+        """Behind a stopped edge: start the app and probe sign-up. Then open and test."""
+        self._compose(release, "stop", "edge")
+        self._up(release, "--no-deps", *APP_SERVICES)
+        self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
+        # Recreated: a checkout replaces the config file the old container still holds.
+        self._up(release, "--force-recreate", "--no-deps", "edge")
+        self._ok([sys.executable, str(ROOT / "scripts" / "prod_smoke.py"), "--domain", self.domain])
+
+    def _take_offline(self) -> str:
+        """Stop the edge and the app; says what happened."""
+        try:
+            self._compose(self.candidate, "stop", "edge", *APP_SERVICES)
+        except DeployError as error:
+            return f"could not stop the site ({error}): stop it by hand now"
+        return "the site is offline"
+
+    def _switch(self) -> None:
+        """Serve the candidate; on failure go back to what release.env records."""
+        try:
+            self._serve(self.candidate)
+        except DeployError as error:
+            if not self.current.exists():
+                outcome = self._take_offline()
+                raise DeployError(f"{error}. Nothing to go back to: {outcome}") from None
+            try:
+                self._serve(self.current)
+            except DeployError as again:
+                outcome = self._take_offline()
+                raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
+            raise DeployError(f"{error}. The previous app is running again") from None
+        self.candidate.replace(self.current)
+
+    def deploy(self, commit: str, postgres: bool) -> None:
+        self._check_commit(commit)
+        self._check_checkout(commit)
+        self._check_host()
+        running = _read_release(self.current)
+        if running and not self._is_ancestor(running.migrate.commit, commit):
+            raise DeployError("older than the database schema: use rollback")
+
+        app = self._verified(IMAGE, commit)
+        if running and not postgres:
+            database = running.postgres
+        else:
+            database = self._verified(POSTGRES_IMAGE, commit)
+        release = _Release(app=app, migrate=app, postgres=database)
+        self._prepare(release)
+
+        # Backed up by the database that is running, before anything touches it.
+        self._back_up(self.current if running else self.candidate, commit)
+        self._up(self.candidate, "--no-deps", "db")
+        if running:
+            # The database now runs this image: a later deploy must not move it back.
+            running = replace(running, postgres=database)
+            _write_release(self.current, running)
+        self._up(self.candidate, "--no-deps", "redis", "kafka")
+        self._compose(self.candidate, "run", "--rm", "--no-deps", "topic-init")
+        self._compose(self.candidate, "run", "--rm", "--no-deps", "migrate")
+        if running:
+            # The schema has moved, whatever happens to the app.
+            _write_release(self.current, replace(release, app=running.app))
+        self._switch()
+
+    def rollback(self, commit: str) -> None:
+        self._check_commit(commit)
+        self._check_host()
+        running = _read_release(self.current)
+        if not running:
+            raise DeployError("nothing is deployed")
+        if commit == running.app.commit or not self._is_ancestor(commit, running.app.commit):
+            raise DeployError("rollback goes to a commit older than the running app")
+        self._prepare(replace(running, app=self._verified(IMAGE, commit)))
+        self._switch()
+
+
+@contextmanager
+def _one_at_a_time(state: Path) -> Iterator[None]:
+    with open(state / "deploy.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DeployError("another deploy is running") from None
+        yield
+
+
+def main(
+    argv: list[str],
+    run: _Runner = _run,
+    fetch: _Fetcher = _fetch,
+    first_release: str = FIRST_RELEASE,
+) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR)
+    actions = parser.add_subparsers(dest="action", required=True)
+    deploy = actions.add_parser("deploy")
+    deploy.add_argument("commit")
+    deploy.add_argument("--postgres", action="store_true", help="also move the database image")
+    actions.add_parser("rollback").add_argument("commit")
+    args = parser.parse_args(argv)
+    try:
+        if not COMMIT.fullmatch(args.commit):
+            raise DeployError("give the full 40-character commit")
+        deployer = _Deployer(args.config_dir, run, fetch, first_release)
+        with _one_at_a_time(deployer.state):
+            if args.action == "deploy":
+                deployer.deploy(args.commit, args.postgres)
+            else:
+                deployer.rollback(args.commit)
+    except (DeployError, OSError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    print(f"DONE: {args.action} {args.commit}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
