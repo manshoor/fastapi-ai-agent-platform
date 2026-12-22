@@ -146,6 +146,7 @@ async def reset_password(payload: ResetRequest, request: Request, session: Sessi
         )
     )
     await tokens.revoke_all(session, user_id)
+    # A newer mail may be mid-send: its drafted code must not start working after this.
     await void_codes(session, user_id, EmailKind.RESET)
     await drop_waiting_mail(session, user_id, EmailKind.RESET)
     await clear_failures(session, user_id, FailureKind.PASSWORD)

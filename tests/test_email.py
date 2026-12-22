@@ -525,6 +525,25 @@ async def test_only_the_newest_of_two_waiting_mails_is_sent(app, client, account
     assert (await reset(client, code_in(outbox[-1]))).status_code == 204
 
 
+async def test_a_reset_during_a_send_voids_that_mails_code(
+    app, client, account, outbox, monkeypatch
+):
+    owner = await account()
+    await deliver(app)
+    held = await reset_code(app, client, outbox, owner["email"])
+    await forgot(client, owner["email"])
+    activate = worker._activate
+
+    async def reset_first(*args):
+        assert (await reset(client, held)).status_code == 204
+        await activate(*args)
+
+    monkeypatch.setattr(worker, "_activate", reset_first)
+    assert await once(app) is worker.Delivery.HANDLED
+
+    assert (await reset(client, code_in(outbox[-1]))).status_code == 400
+
+
 def waiting_state(slots: int) -> SimpleNamespace:
     """App state for a mail request, with no database behind it."""
 
