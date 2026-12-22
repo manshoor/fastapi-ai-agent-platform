@@ -62,6 +62,8 @@ FLOOR_LINE = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
 # What the services of a release need from its commit, to be started again later.
 RELEASE_FILES = ("compose.prod.yaml", "docker/edge/nginx.prod.conf", "docker/edge/install-cert.sh")
 RELEASE_FILES += ("scripts/prod_smoke.py",)
+# Without these a release cannot be started again. The rest is absent from older releases.
+SERVING_FILES = RELEASE_FILES
 # The timers run these from <state>/current, whatever is checked out.
 RELEASE_FILES += ("compose.restore-test.yaml", "scripts/init_prod_env.py", "scripts/prod_certs.py")
 RELEASE_FILES += ("scripts/prod_deploy.py", "scripts/prod_backup.py", "scripts/prod_status.py")
@@ -517,7 +519,10 @@ class _Deployer:
         """This release's Compose and edge files, kept in the state folder."""
         folder = self.state / "releases" / commit
         for name in RELEASE_FILES:
-            content = self._ok(["git", "show", f"{commit}:{name}"])
+            show = ["git", "show", f"{commit}:{name}"]
+            if name not in SERVING_FILES and self._code(["git", "cat-file", "-e", show[2]]):
+                continue
+            content = self._ok(show)
             target = folder / name
             target.parent.mkdir(parents=True, exist_ok=True)
             # Renamed into place: a cut write never looks like a saved file.
@@ -553,7 +558,11 @@ class _Deployer:
         self._point_current(self.stack.parent)
 
     def _point_current(self, release: Path) -> None:
-        """<state>/current: the saved files of what runs, renamed into place."""
+        """<state>/current: the saved files of what runs, renamed into place.
+
+        A release older than the timers keeps the link on the newer scripts."""
+        if not (release / "scripts" / "prod_status.py").exists():
+            return
         scratch = self.state / "current.tmp"
         scratch.unlink(missing_ok=True)
         scratch.symlink_to(release.relative_to(self.state))

@@ -1,5 +1,8 @@
 """The weekly restore test, with Docker and restic faked."""
 
+import json
+import os
+import signal
 from pathlib import Path
 from runpy import run_path
 
@@ -92,6 +95,46 @@ def test_the_fetched_accounts_are_removed_after_any_failure(dirs, failing):  # n
     assert act(dirs, Partly(dirs[1])) != 0
     assert not (dirs[1] / "restore-test").exists()
     assert not (dirs[1] / "restore-test.ok").exists()
+
+
+def test_the_restore_test_needs_room_for_the_database_twice(dirs, monkeypatch):  # noqa: F811
+    disk = type("Disk", (), {"free": 3 * 1024**3})
+    monkeypatch.setattr("shutil.disk_usage", lambda path: disk)
+
+    class Big(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            code, text = super().__call__(command, output, stdin)
+            if "restic restore" in " ".join(command):
+                (found,) = (self.state / "restore-test").rglob("manifest.json")
+                manifest = json.loads(found.read_text()) | {"database_bytes": 1024**3}
+                found.write_text(json.dumps(manifest))
+            return code, text
+
+    server = Big(dirs[1])
+    assert act(dirs, server) != 0
+    assert not server.ran("up --wait") and not (dirs[1] / "restore-test").exists()
+
+
+def test_a_stop_from_systemd_still_cleans_up(dirs):  # noqa: F811
+    class Stopped(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "up" in command:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return super().__call__(command, output, stdin)
+
+    def unhandled(number, frame):
+        raise AssertionError("SIGTERM was not handled")
+
+    before = signal.signal(signal.SIGTERM, unhandled)
+    try:
+        server = Stopped(dirs[1])
+        with pytest.raises(SystemExit):
+            act(dirs, server)
+        assert "down --volumes" in server.lines()[-1]
+        assert not (dirs[1] / "restore-test").exists()
+        assert signal.getsignal(signal.SIGTERM) == unhandled
+    finally:
+        signal.signal(signal.SIGTERM, before)
 
 
 def test_every_command_names_the_test_project(dirs):  # noqa: F811  # noqa: F811

@@ -37,6 +37,8 @@ class Restoring(Server):
         self.down = {"db"}
         self.revisions = ["0014_accounts", HEAD]
         self.counted = dict(ROWS)
+        # The database's comment: set by the load's transaction.
+        self.comment = ""
         self.loads: list[list[str]] = []
 
     def run(self, command, output=None, stdin=None):
@@ -44,8 +46,12 @@ class Restoring(Server):
         line = " ".join(command)
         if code:
             return code, text
+        if " up " in line and line.endswith(" db"):
+            self.down = self.down - {"db"}
         if "walk_revisions" in line:
             return 0, "".join(f"{r}\n" for r in self.revisions)
+        if "shobj_description" in line:
+            return 0, self.comment + "\n"
         if "information_schema" in line:
             return 0, self.tables + "\n"
         if stdin and "psql" in line:
@@ -87,7 +93,6 @@ def test_restore_on_a_new_server(dirs):  # noqa: F811
     assert len(server.loads) == 1
     assert "UPDATE public.ai_jobs" in " ".join(server.loads[0])
     assert release(state)["APP_COMMIT"] == NEW
-    assert not (state / "restore.started").exists()
     # Kept and empty: restic mounts it, and every later backup needs the mount.
     assert list((state / "restore").iterdir()) == []
 
@@ -127,17 +132,58 @@ def test_a_database_with_data_is_refused_and_the_site_stays_up(dirs):  # noqa: F
     assert not server.ran("stop edge") and jwt(dirs[0]) == before and not server.loads
 
 
-@pytest.mark.parametrize("failing", ["pg_restore", "--no-deps topic-init"])
-def test_a_stopped_restore_can_be_run_again(dirs, capsys, failing):  # noqa: F811
-    server = Restoring(dirs[1], failing=failing)
+DIGEST = hashlib.sha256(b"PGDMP-local-fake").hexdigest()
+LOADED = f"restore:{DIGEST}:2026-12-22T00:00:00+00:00"
+
+
+def test_a_load_that_failed_is_loaded_again(dirs, capsys):  # noqa: F811
+    server = Restoring(dirs[1], failing="pg_restore")
     assert act(dirs, server, "latest") != 0
     assert "Run again" in capsys.readouterr().err
     again = Restoring(dirs[1])
-    # A load that failed left nothing; one that committed left its tables.
-    loaded = failing != "pg_restore"
-    again.tables = "31" if loaded else "0"
     assert act(dirs, again, "latest") == 0
-    assert len(again.loads) == (0 if loaded else 1)
+    assert len(again.loads) == 1
+
+
+def test_a_load_that_committed_is_not_loaded_twice(dirs):  # noqa: F811
+    assert act(dirs, Restoring(dirs[1], failing="--no-deps topic-init"), "latest") != 0
+    again = Restoring(dirs[1])
+    again.tables, again.comment = "31", LOADED
+    assert act(dirs, again, "latest") == 0
+    assert not again.loads
+
+
+def test_another_backup_is_not_loaded_over_an_unfinished_restore(dirs, capsys):  # noqa: F811
+    server = Restoring(dirs[1])
+    server.tables, server.comment = "31", "restore:" + "0" * 64 + ":2026-12-20T02:30:00+00:00"
+    server.down = set()
+    assert act(dirs, server, "latest") != 0
+    assert "2026-12-20" in capsys.readouterr().err and not server.ran("stop edge")
+
+
+def test_the_comment_of_an_old_restore_does_not_skip_a_new_one(dirs):  # noqa: F811
+    """Deployed since: the database holds live data, whatever it says."""
+    installed(dirs)
+    server = Restoring(dirs[1])
+    server.tables, server.comment, server.down = "31", LOADED, set()
+    assert act(dirs, server, "latest") != 0
+    assert not server.ran("stop edge") and not server.loads
+
+
+def test_the_load_marks_the_database_in_its_own_transaction(dirs):  # noqa: F811
+    server = Restoring(dirs[1])
+    assert act(dirs, server, "latest") == 0
+    assert server.loads[0][-1] == LOADED
+
+
+def test_a_stopped_database_is_checked_before_anything_changes(dirs):  # noqa: F811
+    installed(dirs)
+    server, before = Restoring(dirs[1]), jwt(dirs[0])
+    server.tables, server.down = "31", {"db"}
+    assert act(dirs, server, "latest") != 0
+    assert not server.ran("stop edge") and jwt(dirs[0]) == before
+    started = next(c for c in server.commands if c[-2:] == ["--no-deps", "db"])
+    assert str(dirs[1] / "releases" / OLD / "compose.prod.yaml") in started
 
 
 def test_a_signal_is_handled_as_in_a_deploy(dirs, capsys):  # noqa: F811

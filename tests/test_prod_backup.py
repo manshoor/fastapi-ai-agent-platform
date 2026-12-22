@@ -105,6 +105,7 @@ def test_a_failed_upload_keeps_the_dump(dirs, failing):
     assert manifest["size"] == len(dump)
     assert manifest["rows"] == {"users": 2, "items": 3, "alembic_version": 1}
     assert manifest["head"] == "0015_ai_usage" and manifest["commit"] == COMMIT
+    assert manifest["database_bytes"] == 10**8
 
 
 def test_an_upload_the_repository_does_not_list_keeps_the_dump(dirs):
@@ -132,6 +133,39 @@ def test_disk_space_is_checked_before_the_dump(dirs, monkeypatch):
 def test_a_failed_dump_leaves_nothing(dirs):
     assert act(dirs, Server(failing="pg_dump")) != 0
     assert pending(dirs[1]) == []
+
+
+def test_kept_dumps_go_out_when_the_database_cannot_be_dumped(dirs):
+    act(dirs, Server(failing="restic backup"))
+    server = Server(failing="pg_dump")
+    assert act(dirs, server) != 0
+    assert server.ran("restic backup") and pending(dirs[1]) == []
+
+
+def test_one_folder_that_cannot_be_uploaded_does_not_block_the_rest(dirs):
+    act(dirs, Server(failing="restic backup"))
+    (old,) = pending(dirs[1])
+
+    class Picky(Server):
+        def __call__(self, command, output=None, stdin=None):
+            if "backup" in command and command[-1].endswith(old.name):
+                return 1, ""
+            return super().__call__(command, output, stdin)
+
+    assert act(dirs, Picky()) != 0
+    assert pending(dirs[1]) == [old]
+
+
+def test_the_stamp_is_the_age_of_the_newest_uploaded_backup(dirs):
+    assert act(dirs, Server()) == 0
+    newest = (dirs[1] / "backup.ok").stat().st_mtime
+    act(dirs, Server(failing="restic backup"))
+    (old,) = pending(dirs[1])
+    manifest = json.loads((old / "manifest.json").read_text())
+    manifest["created"] = "2020-01-01T00:00:00+00:00"
+    (old / "manifest.json").write_text(json.dumps(manifest))
+    assert act(dirs, Server(failing="pg_dump")) != 0
+    assert (dirs[1] / "backup.ok").stat().st_mtime == newest
 
 
 def test_restic_must_be_set_up(dirs, capsys):

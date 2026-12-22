@@ -11,8 +11,10 @@ The checkout must be at the commit, as for a deploy. See docs/restore.md.
 
 Unfinished rewrites, unsent mail, codes and logins do not survive: scripts/prod_restore.sql.
 
-A run that is stopped can be run again. <state>/restore.started names the backup whose
-load was begun; a database that has tables is accepted only with that mark.
+A run that is stopped can be run again. The load's own transaction writes the backup's
+digest into the database's comment, so it is there only if the load committed. A database
+with tables is accepted only with that comment and no release.env, which every finished
+deploy or restore writes.
 
 Standard library only: it runs on the server's own Python.
 """
@@ -36,6 +38,10 @@ REVISIONS = (
     "for r in ScriptDirectory.from_config(Config('alembic.ini')).walk_revisions():\n"
     "    print(r.revision)\n"
 )
+COMMENT = (
+    "SELECT coalesce(shobj_description(oid, 'pg_database'), '') FROM pg_database"
+    " WHERE datname = current_database()"
+)
 TABLES = (
     "SELECT count(*) FROM information_schema.tables"
     " WHERE table_schema NOT IN ('pg_catalog', 'information_schema')"
@@ -43,18 +49,24 @@ TABLES = (
 
 
 class _Restorer(deploy["_Deployer"]):
-    @property
-    def load_mark(self) -> Path:
-        return self.state / "restore.started"
+    def _query(self, release: Path, query: str) -> str:
+        command = ["psql", "-U", "app", "-d", "app", "-At", "-c", query]
+        return self._compose(release, "exec", "-T", "db", *command).strip()
 
-    def _check_empty(self, digest: str) -> bool:
+    def _check_empty(self, release: Path, digest: str) -> bool:
         """True when there is nothing yet; False when this backup is already loaded."""
-        query = ["psql", "-U", "app", "-d", "app", "-At", "-c", TABLES]
-        count = self._compose(self.candidate, "exec", "-T", "db", *query).strip()
-        if count == "0":
+        if self._query(release, TABLES) == "0":
             return True
-        if self.load_mark.exists() and self.load_mark.read_text().strip() == digest:
-            return False
+        comment = self._query(release, COMMENT)
+        # release.env means a deploy or restore finished since: the data is live.
+        if comment.startswith("restore:") and not self.current.exists():
+            _, loaded, created = comment.split(":", 2)
+            if loaded == digest:
+                return False
+            raise DeployError(
+                f"the database holds an unfinished restore of the backup made {created}: "
+                "run again with that snapshot, or remove the postgres_data volume"
+            )
         raise DeployError(
             "the database is not empty. A restore never overwrites data: "
             "remove the postgres_data volume first, if that is what you mean"
@@ -89,28 +101,39 @@ class _Restorer(deploy["_Deployer"]):
         if manifest["head"] not in self._compose(self.candidate, *command).split():
             raise DeployError("the backup's schema is newer than this release: use a newer commit")
         digest = manifest["sha256"]
-        if self._database_runs(self.candidate):
-            self._check_empty(digest)
+        # A stopped database of this server is started as recorded and looked into first.
+        looked = self.current if self.current.exists() else self.candidate
+        if self.current.exists() and not self._database_runs(self.current):
+            running = deploy["_read_release"](self.current)
+            candidate = self.stack
+            self.stack = self._files_of(running.app.commit)
+            self._up(self.current, "--no-deps", "db")
+            self.stack = candidate
+        if self._database_runs(looked):
+            self._check_empty(self.candidate, digest)
 
         self._rotate_jwt_secret()
         self.switching = True
         self._stop(self.candidate, "edge", *deploy["APP_SERVICES"])
         self._up(self.candidate, "--no-deps", "db")
-        if self._check_empty(digest):
+        empty = self._check_empty(self.candidate, digest)
+        if empty:
             backup["check_contents"](self, self.candidate, folder, manifest)
-            self.load_mark.write_text(digest + "\n")
-            clean_up = CLEAN_UP.read_text()
-            backup["load_dump"](self, self.candidate, folder, manifest, clean_up)
-
-        # Nothing to go back to: a failure from here on leaves the site offline.
+        # Nothing to go back to from here: a failure leaves the site offline. Moved before
+        # the load, so that release.env never stands beside a half-finished restore.
         if self.current.exists():
             self.current.replace(self.state / "release.before-restore.env")
+        if empty:
+            comment = f"restore:{digest}:{manifest['created']}"
+            clean_up = CLEAN_UP.read_text()
+            backup["load_dump"](self, self.candidate, folder, manifest, clean_up, comment)
+
         self._up(self.candidate, "--no-deps", "redis", "kafka")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "topic-init")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "migrate")
         self._switch()
-        self.load_mark.unlink()
-        backup["empty_folder"](self.state / "restore")
+        if (self.state / "restore").is_dir():
+            backup["empty_folder"](self.state / "restore")
 
 
 def main(argv: list[str], run=backup["_run"], fetch=deploy["_fetch"], project: str = "") -> int:

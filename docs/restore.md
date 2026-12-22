@@ -27,7 +27,8 @@ A restore goes into an empty database only. You lose what changed after the back
    `sudo python3 scripts/prod_certs.py issue --agree-tos --email <you>`.
 5. `sudo python3 scripts/prod_backup.py list` shows the snapshots.
 6. `git checkout --detach <commit>`: the release that ran before, or a newer one.
-7. `sudo python3 scripts/prod_restore.py <commit> <snapshot>`. It opens the site at the end.
+7. `sudo python3 scripts/prod_restore.py <commit> <snapshot id>`. It opens the site at the end.
+   Give the id, not `latest`: a newer snapshot may appear between two runs.
 8. `sudo python3 scripts/prod_status.py --print`
 9. Tell every user to reset their password. A password they changed after the backup is the
    old one again, and whoever knew the old one can sign in until they do.

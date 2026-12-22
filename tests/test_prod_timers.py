@@ -8,7 +8,7 @@ from pathlib import Path
 from runpy import run_path
 
 import pytest
-from test_prod_deploy import NEW, OLD, Server, act, dirs, installed  # noqa: F401
+from test_prod_deploy import FLOOR, NEW, OLD, Server, act, dirs, installed  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 UNITS = ROOT / "docker" / "systemd"
@@ -72,6 +72,23 @@ def test_the_files_the_scripts_read_while_running_are_saved(saved):
         "docker/edge/install-cert.sh",
     ):
         assert (saved / name).is_file(), name
+
+
+def test_a_release_without_the_timer_scripts_keeps_the_newer_ones(dirs):  # noqa: F811
+    """Rolling back to a release older than the timers must not break them."""
+    state = dirs[1]
+    installed(dirs)
+
+    class Older(Server):
+        def run(self, command, output=None):
+            code, text = super().run(command, output)
+            if command[:2] == ["git", "cat-file"] and command[3].startswith(FLOOR):
+                if command[3].endswith(("prod_status.py", "prod_backup.py")):
+                    return 128, ""
+            return code, text
+
+    assert act(dirs, Older(head=FLOOR), "rollback", FLOOR) == 0
+    assert (state / "current").resolve().name == OLD
 
 
 def test_current_points_at_the_release_that_runs(dirs):  # noqa: F811

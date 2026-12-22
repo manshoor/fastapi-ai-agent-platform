@@ -139,20 +139,32 @@ def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
 # it got. Both files then run in one transaction, so the database is empty or neutralised.
 LOAD = r"""set -euo pipefail
 umask 077
-work=$(mktemp -d)
+# Left by a shell that was killed: it holds every account.
+rm -rf /tmp/restore.*
+work=$(mktemp -d /tmp/restore.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 pg_restore -f "$work/dump.sql"
 printf "SELECT set_config('restore.expected', '%s', true);\n" "$2" >"$work/clean.sql"
 printf '%s\n' "$1" >>"$work/clean.sql"
-psql -X -q -v ON_ERROR_STOP=1 --single-transaction -U app -d app \
+if [ -n "${3:-}" ]; then
+    printf "COMMENT ON DATABASE app IS '%s';\n" "$3" >>"$work/clean.sql"
+fi
+# Terse, without context: an error must not print a row of the dump.
+psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse -v SHOW_CONTEXT=never \
+    --single-transaction -U app -d app \
     -f "$work/dump.sql" -f "$work/clean.sql" >/dev/null
 """
 
 
-def load_dump(stack, release: Path, folder: Path, manifest: dict, clean_up: str) -> None:
-    """Into an empty database: the dump, the manifest's row counts and the clean-up."""
+def load_dump(
+    stack, release: Path, folder: Path, manifest: dict, clean_up: str, comment: str = ""
+) -> None:
+    """Into an empty database: the dump, the manifest's row counts and the clean-up.
+
+    `comment` becomes the database's comment, in the same transaction.
+    """
     rows = json.dumps(manifest["rows"])
-    command = ["exec", "-T", "db", "bash", "-c", LOAD, "bash", clean_up, rows]
+    command = ["exec", "-T", "db", "bash", "-c", LOAD, "bash", clean_up, rows, comment]
     stack._ok(stack._command(release, *command), stdin=folder / DUMP)
 
 
@@ -235,6 +247,7 @@ def _dump(stack) -> None:
             "commit": deploy["_read_release"](stack.current).app.commit,
             "head": head,
             "size": dump.stat().st_size,
+            "database_bytes": size,
             "sha256": _sha256(dump),
             "rows": rows,
         }
@@ -247,29 +260,66 @@ def _dump(stack) -> None:
         raise
 
 
+def _stamp(state: Path, created: str) -> None:
+    """backup.ok is as old as the newest backup that is off the server."""
+    stamp = state / "backup.ok"
+    moment = datetime.fromisoformat(created).timestamp()
+    if stamp.exists() and stamp.stat().st_mtime >= moment:
+        return
+    stamp.write_text(created + "\n")
+    os.utime(stamp, (moment, moment))
+
+
+def _upload_one(stack, folder: Path) -> None:
+    inside = f"/backups/nightly/{folder.name}"
+    restic(stack, "backup", "--tag", TAG, "--host", HOST, inside)
+    # Removed only once the repository itself lists it.
+    listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--path", inside)
+    if not json.loads(listed.strip().splitlines()[-1]):
+        raise DeployError("the repository does not list the upload: the dump is kept")
+    created = json.loads((folder / MANIFEST).read_text())["created"]
+    shutil.rmtree(folder)
+    _stamp(stack.state, created)
+
+
 def _upload(stack) -> None:
+    """Every kept folder, newest first. One that fails does not hold up the others."""
     check_restic_env(stack.config)
-    for folder in sorted((stack.state / "backups" / "nightly").iterdir()):
-        inside = f"/backups/nightly/{folder.name}"
-        restic(stack, "backup", "--tag", TAG, "--host", HOST, inside)
-        # Removed only once the repository itself lists it.
-        listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--path", inside)
-        if not json.loads(listed.strip().splitlines()[-1]):
-            raise DeployError("the repository does not list the upload: the dump is kept")
-        created = json.loads((folder / MANIFEST).read_text())["created"]
-        shutil.rmtree(folder)
-        (stack.state / "backup.ok").write_text(created + "\n")
+    failed = []
+    nightly = stack.state / "backups" / "nightly"
+    for folder in sorted(nightly.glob("*"), reverse=True):
+        try:
+            _upload_one(stack, folder)
+        except (DeployError, OSError, ValueError, KeyError, IndexError) as error:
+            failed.append(f"{folder.name}: {error}")
+    if failed:
+        raise DeployError(f"not uploaded, kept: {'; '.join(failed)}")
+
+
+def _new_dump(stack) -> str:
+    """Why there is no new dump; empty when there is one."""
+    try:
+        with _no_deploy(stack.state):
+            # Left by a killed run.
+            for folder in (stack.state / "backups" / "nightly").glob("*"):
+                if not (folder / MANIFEST).exists():
+                    shutil.rmtree(folder)
+            _dump(stack)
+    except (DeployError, OSError, ValueError) as error:
+        return str(error)
+    return ""
 
 
 def _backup(stack) -> None:
-    with _no_deploy(stack.state):
-        # Left by a killed run.
-        for folder in (stack.state / "backups" / "nightly").glob("*"):
-            if not (folder / MANIFEST).exists():
-                shutil.rmtree(folder)
-        _dump(stack)
-    # Without the deploy lock: a slow upload must not hold up a release.
+    problem = _new_dump(stack)
+    # Without the deploy lock: a slow upload must not hold up a release. Kept dumps go
+    # out even when there is no new one.
     _upload(stack)
+    if problem:
+        # The uploads may have freed the space it needed.
+        if problem := _new_dump(stack):
+            raise DeployError(problem)
+        _upload(stack)
 
 
 def _prune(stack) -> None:

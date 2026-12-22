@@ -13,6 +13,7 @@ Standard library only: it runs on the server's own Python.
 
 import argparse
 import shutil
+import signal
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +61,12 @@ def _test(stack) -> None:
     try:
         folder = backup["fetch_snapshot"](stack, stack.current, "latest", "restore-test")
         manifest = backup["read_manifest"](folder)
+        # A second cluster beside the live one, and the dump as text.
+        needed = 2 * manifest.get("database_bytes", 0) + backup["SPARE_BYTES"]
+        if shutil.disk_usage(stack.state).free < needed:
+            raise DeployError(
+                f"less than {needed // 1024**3} GiB free: the test would fill the disk"
+            )
         stack._up(stack.current, "db")
         backup["check_contents"](stack, stack.current, folder, manifest)
         backup["load_dump"](stack, stack.current, folder, manifest, CLEAN_UP.read_text())
@@ -75,10 +82,17 @@ def _test(stack) -> None:
     (stack.state / "restore-test.ok").write_text(datetime.now(UTC).isoformat() + "\n")
 
 
+def _stopped(number: int, frame: object) -> None:
+    # systemd's stop. An exception, so that the project and the accounts are still removed.
+    signal.signal(number, signal.SIG_IGN)
+    sys.exit("stopped")
+
+
 def main(argv: list[str], run=backup["_run"]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--config-dir", type=Path, default=deploy["CONFIG_DIR"])
     args = parser.parse_args(argv)
+    before = signal.signal(signal.SIGTERM, _stopped)
     try:
         stack = backup["open_stack"](args.config_dir, run, PROJECT)
         stack.stack = STACK
@@ -87,6 +101,8 @@ def main(argv: list[str], run=backup["_run"]) -> int:
     except (DeployError, OSError, ValueError, KeyError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, before)
     print("DONE: restore test")
     return 0
 
