@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from runpy import run_path
@@ -848,6 +849,14 @@ def test_a_failed_database_move_prints_the_repair(dirs, capsys):
     assert "--no-deps db" in capsys.readouterr().err
 
 
+class Down(Server):
+    """A killed run left the edge stopped."""
+
+    def __init__(self, **options) -> None:
+        super().__init__(**options)
+        self.down = {"edge"}
+
+
 def killed_switch(dirs) -> Path:
     """What a SIGKILL between `stop edge` and `up edge` leaves."""
     installed(dirs)
@@ -860,7 +869,7 @@ def test_a_rerun_opens_the_recorded_release_before_any_check(dirs, monkeypatch):
     marker = killed_switch(dirs)
     # Nothing that needs the network, disk space or the certificate may come first.
     free_space(monkeypatch, 1)
-    server = Server()
+    server = Down()
     assert act(dirs, server, "deploy", NEW) != 0
     assert server.index("--force-recreate --no-deps edge") < server.index("prod_smoke.py --domain")
     assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
@@ -870,7 +879,7 @@ def test_a_rerun_opens_the_recorded_release_before_any_check(dirs, monkeypatch):
 
 def test_a_rerun_then_goes_on_as_usual(dirs):
     killed_switch(dirs)
-    server = Server()
+    server = Down()
     assert act(dirs, server, "deploy", NEW) == 0
     assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
 
@@ -878,7 +887,7 @@ def test_a_rerun_then_goes_on_as_usual(dirs):
 def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkeypatch):
     marker = killed_switch(dirs)
     free_space(monkeypatch, 1)
-    server = Server(failing="exec -T api python")
+    server = Down(failing="exec -T api python")
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("--force-recreate --no-deps edge") and marker.exists()
 
@@ -886,10 +895,121 @@ def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkey
 def test_a_recovery_that_fails_the_smoke_test_closes_the_edge(dirs, monkeypatch):
     marker = killed_switch(dirs)
     free_space(monkeypatch, 1)
-    server = Server(failing="prod_smoke.py --domain")
+    server = Down(failing="prod_smoke.py --domain")
     assert act(dirs, server, "deploy", NEW) != 0
     edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
     assert " stop " in edge[-1] and marker.exists()
+
+
+def test_a_stale_marker_does_not_stop_a_running_site(dirs, monkeypatch):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("stop edge") and not server.ran(" up ")
+
+
+def test_a_database_off_its_pin_is_not_recovered(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(head=OLD)
+    server.database_image = MOVED
+    assert act(dirs, server, "rollback", OLD) != 0
+    assert not server.ran("stop edge") and not server.ran(" up ")
+    assert "Nothing was changed. Repair: sudo env -i" in capsys.readouterr().err
+
+
+def test_the_last_message_tells_of_a_recovery(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(head=OLD)
+    server.changed = {"redis"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "Nothing was changed" not in errors
+    assert "The recorded release was started first" in errors
+
+
+def test_the_last_message_tells_of_a_failed_recovery(dirs, monkeypatch, capsys):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    assert act(dirs, Down(failing="exec -T api python"), "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "The site is offline" in errors and "Run again: sudo" in errors
+
+
+def test_a_signal_cannot_leave_a_failed_release_open(dirs, monkeypatch, capsys):
+    marker = killed_switch(dirs)
+    server = Down(failing="prod_smoke.py --domain")
+    touch = Path.touch
+
+    def interrupted(path, *args, **kwargs):
+        # The second mark is the one before the edge is closed again.
+        if path == marker and server.ran("prod_smoke.py --domain"):
+            os.kill(os.getpid(), signal.SIGINT)
+        return touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", interrupted)
+    assert act(dirs, server, "deploy", NEW) != 0
+    edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
+    assert " stop " in edge[-1] and not server.ran("git fetch")
+    assert "stopped by SIGINT" in capsys.readouterr().err
+
+
+def test_an_edge_that_cannot_be_closed_is_left_to_the_operator(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(failing=["prod_smoke.py --domain", "stop edge"])
+    # The first stop, before the app starts, works: its failure comes after the smoke test.
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    # Both failures: the smoke test's and the stop's.
+    assert errors.count("exit 1 at") == 2 and "by hand now: sudo env -i" in errors
+    assert "stop edge" in errors and not server.ran("git fetch")
+
+
+def test_a_lapsed_certificate_has_a_way_out(dirs, capsys):
+    marker = killed_switch(dirs)
+    server = Down(failing=["prod_smoke.py --domain", "-checkend"])
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert f"sudo rm {marker}" in errors and "prod_certs.py issue" in errors
+
+
+def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(f"#!/bin/sh\n{script}\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["compose", "--profile", "ops", "pull", "--quiet"],
+        ["compose", "run", "--rm", "--no-deps", "migrate"],
+        ["compose", "exec", "-T", "db", "pg_dump", "-U", "app"],
+        ["compose", "stop", "edge"],
+    ],
+)
+def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
+    docker_stand_in(tmp_path, monkeypatch, "exec sleep 30")
+    for name in deploy["TIME_LIMITS"]:
+        monkeypatch.setitem(deploy["TIME_LIMITS"], name, 1)
+    started = time.monotonic()
+    code, _ = deploy["_run"](["docker", *words])
+    assert code != 0 and time.monotonic() - started < 15
+
+
+def test_a_limited_command_keeps_its_output(tmp_path, monkeypatch):
+    docker_stand_in(tmp_path, monkeypatch, "echo done")
+    target = tmp_path / "out"
+    assert deploy["_run"](["docker", "compose", "stop", "edge"], target) == (0, "")
+    assert target.read_text() == "done\n"
+
+
+def test_the_time_limits_suit_a_large_database():
+    limits = deploy["TIME_LIMITS"]
+    assert limits["pg_dump"] >= 3600 and limits["migrate"] >= 3600
+    assert limits["pull"] >= 1800 and limits["stop"] >= 300
 
 
 def test_the_marker_lasts_while_the_edge_is_stopped_on_purpose(dirs):
