@@ -25,6 +25,7 @@ from app import tokens
 from app.config import RegistrationMode, Settings
 from app.db import get_session
 from app.invites import claim_invite, is_usable, set_invite_user
+from app.mail.codes import EmailKind, queue_email, void_codes
 from app.models import Item, User
 from app.schemas import (
     AccountDeleteRequest,
@@ -154,6 +155,8 @@ async def register(payload: RegisterRequest, request: Request, session: Session)
         user = result.one()
         if invite_id is not None:
             await set_invite_user(session, invite_id, user.id)
+        if settings.auth_email_verification_required:
+            await queue_email(session, user.id, EmailKind.VERIFY)
         await session.commit()
     except IntegrityError as error:
         await session.rollback()
@@ -260,6 +263,7 @@ async def change_password(
     await _lock_confirmed(session, owner_id, confirmed_hash)
     await session.execute(update(User).where(User.id == owner_id).values(password_hash=new_hash))
     await tokens.revoke_all(session, owner_id)
+    await void_codes(session, owner_id, EmailKind.RESET)
     await session.commit()
     return _no_content()
 

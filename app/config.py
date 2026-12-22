@@ -84,6 +84,8 @@ class Settings(DatabaseSettings):
     auth_password_failure_window_seconds: float = Field(default=900, gt=0, le=86400)
     # invite: registration needs an unused code from `python -m app.admin invite create`.
     auth_registration_mode: RegistrationMode = RegistrationMode.OPEN
+    # Rewrites need a verified email, and registration queues the verification mail.
+    auth_email_verification_required: bool = False
     # Counted from login; a refresh never extends it.
     auth_refresh_token_ttl_seconds: int = Field(default=2_592_000, ge=1, le=31_536_000)
     item_owner_limit: int = Field(default=10_000, ge=1, le=1_000_000)

@@ -77,3 +77,10 @@ async def add_failure(
             AuthFailure.created_at <= _window_start(window_seconds),
         )
     )
+
+
+async def clear_failures(session: AsyncSession, user_id: UUID, kind: FailureKind) -> None:
+    """Forget this user's failures of one kind. The caller commits."""
+    await session.execute(
+        delete(AuthFailure).where(AuthFailure.user_id == user_id, AuthFailure.kind == kind)
+    )

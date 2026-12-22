@@ -73,6 +73,18 @@ class AccountDeleteRequest(StrictSchema):
     password: Password = Field(repr=False)
 
 
+class CodeRequest(StrictSchema):
+    code: OpaqueToken = Field(repr=False)
+
+
+class ResetRequest(CodeRequest):
+    new_password: Password = Field(repr=False)
+
+
+class AcceptedResponse(StrictSchema):
+    detail: str
+
+
 class UserResponse(StrictSchema):
     id: UUID
     email: EmailStr
