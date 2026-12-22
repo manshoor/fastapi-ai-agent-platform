@@ -1,0 +1,72 @@
+# Added to compose.prod.yaml for the CI rehearsal only, never on a server. It adds three
+# fake servers and points four settings at them. rehearse.py fails on any other difference
+# between the merged configuration and compose.prod.yaml.
+#
+#   worker --egress--> simulator (OpenAI)      certbot --acme--> pebble (Let's Encrypt)
+#   mailer --egress--> mail (SMTP, Mailpit)
+#
+# Paths are absolute: Compose resolves relative ones against the release's folder.
+services:
+  certbot:
+    environment:
+      REQUESTS_CA_BUNDLE: /rehearsal/ca.pem
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/ca.pem
+        target: /rehearsal/ca.pem
+        read_only: true
+
+  worker:
+    environment:
+      OPENAI_BASE_URL: http://simulator:8080/v1
+
+  mailer:
+    environment:
+      SSL_CERT_FILE: /rehearsal/ca.pem
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/ca.pem
+        target: /rehearsal/ca.pem
+        read_only: true
+
+  simulator:
+    image: fastapi-ai-agent-platform-simulator:ci
+    pull_policy: never
+    networks: [egress]
+
+  mail:
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    pull_policy: never
+    environment:
+      MP_SMTP_BIND_ADDR: 0.0.0.0:587
+      MP_SMTP_TLS_CERT: /certs/mail.pem
+      MP_SMTP_TLS_KEY: /certs/mail.key
+      MP_SMTP_REQUIRE_STARTTLS: "true"
+      MP_SMTP_AUTH_FILE: /certs/smtp-auth
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/certs
+        target: /certs
+        read_only: true
+    # Also on the runner: scripts/prod_status.py sends mail from the host.
+    ports: ["127.0.0.1:587:587", "127.0.0.1:8025:8025"]
+    networks:
+      egress:
+        aliases: [mail.rehearsal.test]
+
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    pull_policy: never
+    command: ["-config", "/certs/pebble.json"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+      # Pebble refuses 5% of good requests by default, to test clients.
+      PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/certs
+        target: /certs
+        read_only: true
+    # It validates the domain over port 80, which the edge publishes on the runner.
+    extra_hosts: ["app.rehearsal.test:host-gateway"]
+    networks: [acme]

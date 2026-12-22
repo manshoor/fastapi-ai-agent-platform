@@ -1,0 +1,356 @@
+"""Rehearse the production stack on a throwaway GitHub runner.
+
+    sudo -H /usr/bin/python3 .github/rehearsal/rehearse.py release
+
+The server scripts run as on a server: /etc/fastapi, /var/lib/fastapi, ports 80 and 443,
+real Docker, git and Compose, images pulled by digest. See SUMMARY for what is faked.
+
+Python 3.12, standard library only.
+"""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import redirect_stderr
+from pathlib import Path
+from runpy import run_path
+
+import reh_checks
+import reh_config
+import reh_flow
+import reh_host
+from reh_host import (
+    CERTS,
+    CONFIG_DIR,
+    DOMAIN,
+    MAIL_HOST,
+    OVERLAYS,
+    PROJECT,
+    STATE_DIR,
+    WORK,
+    RehearsalError,
+    Signature,
+    sh,
+)
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+OVERLAY = OVERLAYS["compose.prod.yaml"]
+RELEASE_FILE = STATE_DIR / "release.env"
+ACME = "https://pebble:14000/dir"
+UNSIGNED = "cannot read the signed build record"
+REAL_TRIES = 3
+
+SUMMARY = """\
+## Production rehearsal: what is faked and what it does not prove
+
+Faked:
+- The releases are commits of a throwaway repository, served as ghcr.io by a registry on
+  the runner. Their signature check (`gh attestation verify` and the download of its
+  records) is answered by the rehearsal. Nothing else inside the server scripts is.
+- OpenAI is the provider simulator, mail goes to Mailpit, certificates come from Pebble
+  (a test Let's Encrypt), all under a test CA.
+- The "new" releases are thin images on the tested one: an extra migration, an extra
+  failing migration, and a broken start command.
+
+Checked for real: the signature of one published `main` image, and that the unchanged
+deploy command refuses an unpublished commit.
+
+Not proven, check on go-live: signatures of this commit's images, pulls from GHCR, Let's
+Encrypt, DNS, the provider's firewall, IPv6, a reboot, real mail delivery, load.
+"""
+
+
+def compose(stack: Path | None = None) -> list[str]:
+    """The Compose command for the running stack, or for this checkout before a deploy."""
+    command = ["docker", "compose", "--project-name", PROJECT]
+    command += ["--env-file", str(CONFIG_DIR / "prod.env")]
+    if RELEASE_FILE.exists():
+        command += ["--env-file", str(RELEASE_FILE)]
+    current = STATE_DIR / "current" / "compose.prod.yaml"
+    stack = stack or (current if current.exists() else WORK / "checkout" / "compose.prod.yaml")
+    return [*command, "-f", str(stack), "-f", str(OVERLAY)]
+
+
+def summarize(text: str) -> None:
+    print(text, flush=True)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as summary:
+            summary.write(text + "\n")
+
+
+def step(name: str) -> None:
+    print(f"\n=== {name}", flush=True)
+
+
+# Setting the server up
+
+
+def check_real_signature() -> None:
+    """The unchanged verification of a published image, before ghcr.io is redirected."""
+    script = run_path(str(CHECKOUT / "scripts" / "prod_deploy.py"))
+    with tempfile.TemporaryDirectory() as folder:
+        settings = f"DOMAIN={DOMAIN}\nPROD_STATE_DIR={folder}\n"
+        Path(folder, "prod.env").write_text(settings)
+        parts = (script["_run"], script["_fetch"], PROJECT)
+        deployer = script["_Deployer"](Path(folder), *parts)
+        for attempt in range(1, REAL_TRIES + 1):
+            try:
+                pin = deployer._verified(script["IMAGE"], reh_host.PUBLISHED)
+                break
+            except script["DeployError"] as error:
+                if attempt == REAL_TRIES:
+                    raise RehearsalError(f"the real signature check failed: {error}") from None
+    print(f"Verified for real: {pin.image}")
+
+
+def set_up_server(releases: reh_host.Releases) -> None:
+    releases.checkout("first")
+    init = str(releases.work / "scripts" / "init_prod_env.py")
+    sh(sys.executable, init, "--domain", DOMAIN)
+    for line in (CONFIG_DIR / "prod.env").read_text().splitlines():
+        name, _, value = line.partition("=")
+        if name in ("POSTGRES_PASSWORD", "JWT_SECRET"):
+            reh_host.secret(value)
+
+    with (CONFIG_DIR / "openai.env").open("a") as file:
+        file.write("OPENAI_API_KEY=local-simulator-only-not-a-real-key\n")
+    password = (WORK / "smtp-password").read_text()
+    with (CONFIG_DIR / "mail.env").open("a") as file:
+        file.write(
+            f"SMTP_HOST={MAIL_HOST}\nSMTP_FROM={reh_host.SENDER}\nSMTP_PORT=587\n"
+            f"SMTP_SECURITY=starttls\nSMTP_USERNAME={reh_host.SMTP_USER}\n"
+            f"SMTP_PASSWORD={password}\n"
+        )
+
+
+def check_overlay(stack: Path) -> None:
+    """The merged configuration differs from production only in the listed places."""
+    command = ["docker", "compose", "--project-name", PROJECT]
+    command += ["--env-file", str(CONFIG_DIR / "prod.env"), "--profile", "ops", "-f", str(stack)]
+    show = ["config", "--format", "json"]
+    # Held in memory: both outputs contain the secrets.
+    base = json.loads(sh(*command, *show))
+    merged = json.loads(sh(*command, "-f", str(OVERLAY), *show))
+    if found := reh_config.forbidden(base, merged):
+        raise RehearsalError(f"the overlay changes more than it may: {', '.join(found)}")
+
+
+def start_fakes() -> None:
+    sh(*compose(), "up", "--detach", "--wait", "simulator", "mail", "pebble")
+    reh_host.add_host("127.0.0.1", DOMAIN)
+    reh_host.add_host("127.0.0.1", MAIL_HOST)
+
+    # Pebble makes a new root on every start: the runner must trust it, as it would
+    # trust Let's Encrypt's.
+    inspect = ["docker", "inspect", "--format"]
+    inspect += ["{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"]
+    address = sh(*inspect, f"{PROJECT}-pebble-1").strip()
+    fetch = ["curl", "--fail", "--silent", "--show-error", "--retry", "20", "--retry-delay", "1"]
+    fetch += ["--retry-all-errors", "--cacert", str(WORK / "ca.pem")]
+    fetch += ["--resolve", f"pebble:15000:{address}", "https://pebble:15000/roots/0"]
+    root = CERTS / "pebble-root.pem"
+    root.write_text(sh(*fetch))
+    reh_host.trust(root, "pebble-root")
+
+
+def issue_certificate(releases: reh_host.Releases) -> None:
+    script = str(releases.work / "scripts" / "prod_certs.py")
+    arguments = ["issue", "--agree-tos", "--email", "ops@example.com"]
+    arguments += ["--server", ACME, "--overlay", str(OVERLAY)]
+    subprocess.run(
+        [sys.executable, script, *arguments], check=True, env=reh_host.host_environment()
+    )
+
+
+# Deploys
+
+
+def deploy(releases: reh_host.Releases, name: str, **options) -> tuple[int, str]:
+    """Run the release's own prod_deploy.py. `options`: action, signature."""
+    commit = releases.checkout(name)
+    script = run_path(str(releases.work / "scripts" / "prod_deploy.py"))
+    signature = options.get("signature", Signature.ACCEPTED)
+    run = reh_host.faked_run(script["_run"], signature)
+    arguments = [options.get("action", "deploy"), commit]
+    errors = io.StringIO()
+    with redirect_stderr(errors):
+        code = script["main"](arguments, run, reh_host.fake_fetch, PROJECT)
+    print(reh_host.scrub(errors.getvalue()), end="", flush=True)
+    return code, errors.getvalue()
+
+
+def must_deploy(releases: reh_host.Releases, name: str, action: str = "deploy") -> None:
+    code, _ = deploy(releases, name, action=action)
+    if code:
+        raise RehearsalError(f"{action} of the {name} release failed")
+
+
+def recorded(name: str) -> str:
+    """The commit release.env records for the app or the migrations."""
+    for line in RELEASE_FILE.read_text().splitlines():
+        if line.startswith(f"{name}_COMMIT="):
+            return line.partition("=")[2]
+    raise RehearsalError(f"release.env records no {name} commit")
+
+
+def query(statement: str) -> str:
+    command = ["exec", "-T", "db", "psql", "-U", "app", "-d", "app", "-At", "-c", statement]
+    return sh(*compose(), *command).strip()
+
+
+def schema() -> str:
+    return query("SELECT version_num FROM alembic_version")
+
+
+def check_refusals(releases: reh_host.Releases) -> None:
+    """An unpublished commit changes nothing: by the real command, and with a signature
+    that does not verify."""
+    commit = releases.checkout("first")
+    script = str(releases.work / "scripts" / "prod_deploy.py")
+    # The real command, unchanged. GitHub's records are unreachable, so it cannot be
+    # answered by anyone.
+    reh_host.add_host("127.0.0.1", "api.github.com")
+    try:
+        done = subprocess.run(
+            [sys.executable, script, "deploy", commit],
+            capture_output=True,
+            text=True,
+            env=reh_host.host_environment(),
+        )
+    finally:
+        reh_host.remove_host("api.github.com")
+    if done.returncode == 0 or UNSIGNED not in done.stderr:
+        print(reh_host.scrub(done.stderr[-2000:]))
+        raise RehearsalError("the unchanged command did not refuse an unsigned commit")
+
+    code, _ = deploy(releases, "first", signature=Signature.REFUSED)
+    if not code:
+        raise RehearsalError("a signature that does not verify was accepted")
+    if RELEASE_FILE.exists() or sh(*compose(), "ps", "--all", "--quiet", "api").strip():
+        raise RehearsalError("a refused deploy changed the server")
+
+
+def new_invite() -> str:
+    command = ["exec", "-T", "api", "python", "-m", "app.admin", "invite", "create"]
+    for line in sh(*compose(), *command).splitlines():
+        if line.startswith("code: "):
+            return reh_host.secret(line.removeprefix("code: "))
+    raise RehearsalError("no invite code was created")
+
+
+# Scenarios
+
+
+def release(releases: reh_host.Releases) -> None:
+    """Fresh install and user flow, upgrade, two failing releases, rollback, exposure."""
+    step("an unpublished commit is refused")
+    check_refusals(releases)
+
+    usage = reh_checks.Usage()
+    usage.start()
+    step("fresh install")
+    must_deploy(releases, "first")
+    first_schema = schema()
+    step("user flow")
+    account = reh_flow.journey(new_invite())
+
+    step("upgrade with a migration")
+    must_deploy(releases, "upgrade")
+    upgraded = schema()
+    if upgraded == first_schema or recorded("APP") != releases.commits["upgrade"]:
+        raise RehearsalError("the upgrade did not migrate and switch")
+    reh_flow.check_data(account)
+
+    step("a release that opens sign-up goes back by itself")
+    code, errors = deploy(releases, "open_signup")
+    if not code or "The previous app is running again" not in errors:
+        raise RehearsalError("the bad release did not go back")
+    if recorded("APP") != releases.commits["upgrade"]:
+        raise RehearsalError("release.env left the old app")
+    reh_flow.check_data(account)
+
+    step("a release whose migration fails changes nothing")
+    before = RELEASE_FILE.read_text()
+    code, _ = deploy(releases, "bad_migration")
+    if not code or RELEASE_FILE.read_text() != before:
+        raise RehearsalError("the failing migration was not refused")
+    half = query("SELECT to_regclass('public.rehearsal_half') IS NULL")
+    if schema() != upgraded or half != "t":
+        raise RehearsalError("the failing migration left something behind")
+    reh_flow.check_data(account)
+
+    step("rollback")
+    must_deploy(releases, "first", action="rollback")
+    if recorded("APP") != releases.commits["first"] or schema() != upgraded:
+        raise RehearsalError("rollback did not move only the app")
+    reh_flow.check_data(account)
+
+    step("ports, client addresses and outbound access")
+    reh_checks.check_ports()
+    server = reh_checks.make_client()
+    try:
+        reh_checks.check_client_address(compose())
+        reh_checks.check_outbound(compose())
+    finally:
+        server.terminate()
+
+    ids = sh(*compose(), "ps", "--quiet", *reh_checks.SERVICES).split()
+    images = sh("docker", "inspect", "--format", "{{.Image}}", *ids).split()
+    summarize(usage.report(sorted(set(images))))
+
+
+SCENARIOS = {"release": release}
+
+
+def show_logs() -> None:
+    """For a failure. Services log no addresses, codes or passwords; scrubbed anyway."""
+    if not (CONFIG_DIR / "prod.env").exists() or not OVERLAY.exists():
+        return
+    command = [*compose(), "logs", "--no-color", "--tail", "60"]
+    done = subprocess.run(command, capture_output=True, text=True)
+    print(reh_host.scrub(done.stdout[-60000:]))
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1 or argv[0] not in SCENARIOS:
+        print(f"usage: rehearse.py {{{','.join(SCENARIOS)}}}", file=sys.stderr)
+        return 2
+    try:
+        reh_host.check_runner(dict(os.environ), os.getuid())
+        step("certificates and a published signature")
+        reh_host.prepare_files()
+        check_real_signature()
+
+        step("releases, their images and a local ghcr.io")
+        reh_host.pull_fakes()
+        images = reh_host.build_releases()
+        reh_host.start_registry()
+        releases = reh_host.Releases(CHECKOUT)
+        reh_host.publish(releases, images)
+
+        step("server setup and certificate")
+        set_up_server(releases)
+        check_overlay(releases.work / "compose.prod.yaml")
+        start_fakes()
+        issue_certificate(releases)
+
+        SCENARIOS[argv[0]](releases)
+    except Exception as error:
+        print(f"REHEARSAL FAIL: {reh_host.scrub(str(error))}", file=sys.stderr, flush=True)
+        show_logs()
+        if not isinstance(error, RehearsalError):
+            raise
+        return 1
+    finally:
+        summarize(SUMMARY)
+    shutil.rmtree(WORK / "build", ignore_errors=True)
+    print(f"REHEARSAL PASS: {argv[0]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

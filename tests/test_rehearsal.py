@@ -1,0 +1,194 @@
+"""The production rehearsal (.github/rehearsal). Nothing is started and nothing connects."""
+
+import ast
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+FOLDER = ROOT / ".github" / "rehearsal"
+sys.path.insert(0, str(FOLDER))
+
+import reh_checks  # noqa: E402
+import reh_config  # noqa: E402
+import reh_host  # noqa: E402
+
+PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
+RUNNER = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+ADDED = {"simulator", "mail", "pebble"}
+
+
+def overlay() -> dict:
+    return yaml.safe_load((FOLDER / "compose.rehearsal.yaml").read_text())
+
+
+@pytest.mark.parametrize("path", sorted(FOLDER.rglob("*.py")), ids=lambda path: path.name)
+def test_the_rehearsal_parses_on_the_runner_python(path):
+    ast.parse(path.read_text(), feature_version=(3, 12))
+
+
+@pytest.mark.parametrize("missing", sorted(RUNNER))
+def test_it_runs_only_on_a_hosted_runner(missing):
+    environment = {name: value for name, value in RUNNER.items() if name != missing}
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.check_runner(environment, uid=0)
+
+
+def test_it_needs_root_and_accepts_a_hosted_runner():
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.check_runner(RUNNER, uid=1000)
+    reh_host.check_runner(RUNNER, uid=0)
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.commands = []
+
+    def __call__(self, command, output=None, *rest):
+        self.commands.append(command)
+        return 0, "real"
+
+
+VERIFY = ["gh", "attestation", "verify", "oci://x@sha256:0"]
+
+
+def test_only_the_signature_check_is_faked():
+    real = Recorder()
+    run = reh_host.faked_run(real, reh_host.Signature.ACCEPTED)
+    assert run(VERIFY) == (0, "")
+    others = [["gh", "auth", "status"], ["git", "fetch"], ["openssl", "verify", "x"]]
+    others += [["docker", "buildx", "imagetools", "inspect", "x"]]
+    for command in others:
+        assert run(command) == (0, "real")
+    assert real.commands == others
+
+
+def test_a_refused_signature_fails():
+    run = reh_host.faked_run(Recorder(), reh_host.Signature.REFUSED)
+    assert run(VERIFY)[0] != 0
+
+
+def test_the_overlay_follows_the_production_file():
+    command = ["docker", "compose", "--env-file", "a", "-f", "/x/compose.prod.yaml", "up", "-f"]
+    expected = command[:6] + ["-f", str(reh_host.WORK / "compose.rehearsal.yaml")] + command[6:]
+    assert reh_host.with_overlay(command) == expected
+    assert reh_host.with_overlay(["docker", "version"]) == ["docker", "version"]
+
+
+def test_only_the_attestation_address_is_answered():
+    assert b"attestations" in reh_host.fake_fetch(reh_host.ATTESTATIONS + "sha256:0")
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.fake_fetch("https://api.github.com/repos/other/thing")
+
+
+def test_the_overlay_adds_three_fakes_and_changes_four_settings():
+    services = overlay()["services"]
+    assert set(overlay()) == {"services"}
+    assert set(services) == ADDED | {"certbot", "worker", "mailer"}
+    assert set(services["worker"]) == {"environment"}
+    assert set(services["worker"]["environment"]) == {"OPENAI_BASE_URL"}
+    assert set(services["mailer"]) == set(services["certbot"]) == {"environment", "volumes"}
+    assert set(services["mailer"]["environment"]) == {"SSL_CERT_FILE"}
+    assert set(services["certbot"]["environment"]) == {"REQUESTS_CA_BUNDLE"}
+
+
+@pytest.mark.parametrize("name", sorted(ADDED - {"simulator"}))
+def test_the_fake_servers_are_pinned_by_digest(name):
+    assert PINNED.fullmatch(overlay()["services"][name]["image"])
+
+
+BASE = {
+    "name": "p",
+    "services": {
+        "api": {"mem_limit": "1", "networks": {"data": None}, "environment": {"A": "1"}},
+        "worker": {"networks": {"egress": None}, "environment": {"OPENAI_BASE_URL": "real"}},
+        "mailer": {"environment": {}, "volumes": []},
+        "edge": {"ports": [{"published": "443"}]},
+    },
+    "networks": {"data": {"internal": True}},
+}
+CA = {"type": "bind", "target": "/rehearsal/ca.pem"}
+
+
+def merged(change) -> dict:
+    copy = yaml.safe_load(yaml.safe_dump(BASE))
+    change(copy)
+    return copy
+
+
+def test_the_listed_differences_are_accepted():
+    def change(config):
+        config["services"]["worker"]["environment"]["OPENAI_BASE_URL"] = "fake"
+        config["services"]["mailer"]["environment"]["SSL_CERT_FILE"] = "/rehearsal/ca.pem"
+        config["services"]["mailer"]["volumes"] = [CA]
+        config["services"]["mail"] = {"image": "x"}
+
+    assert reh_config.forbidden(BASE, merged(change)) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "key"),
+    [
+        (lambda c: c["networks"]["data"].update(internal=False), "networks.data.internal"),
+        (lambda c: c["services"]["api"].update(mem_limit="2"), "services.api.mem_limit"),
+        (lambda c: c["services"]["edge"].update(ports=[]), "services.edge.ports"),
+        (
+            lambda c: c["services"]["api"]["environment"].update(A="0"),
+            "services.api.environment.A",
+        ),
+        (
+            lambda c: c["services"]["worker"]["networks"].update(extra=None),
+            "services.worker.networks.extra",
+        ),
+        (lambda c: c["services"].pop("api"), "services.api"),
+        (lambda c: c["services"].update(other={}), "services.other"),
+        (
+            lambda c: c["services"]["mailer"].update(volumes=[{"target": "/app/x"}]),
+            "services.mailer.volumes",
+        ),
+    ],
+)
+def test_any_other_difference_is_named(change, key):
+    assert reh_config.forbidden(BASE, merged(change)) == [key]
+
+
+def test_a_secret_value_is_never_named():
+    changed = merged(lambda c: c["services"]["api"]["environment"].update(A="s3cret"))
+    assert "s3cret" not in str(reh_config.forbidden(BASE, changed))
+
+
+# The extra migrations never reach a published image
+
+
+def test_no_rehearsal_migration_is_among_the_real_ones():
+    for path in (ROOT / "migrations" / "versions").glob("*.py"):
+        assert "rehearsal" not in path.read_text().lower(), path.name
+
+
+def test_published_stages_copy_nothing_from_the_rehearsal():
+    text = (ROOT / "Dockerfile").read_text()
+    published = text.partition("FROM runtime AS test")[0]
+    copies = [line for line in published.splitlines() if line.startswith(("COPY", "ADD"))]
+    assert copies and not [line for line in copies if ".github" in line or " . " in line]
+
+
+# Reading Docker's output
+
+
+def test_published_ports_are_read_per_service():
+    listing = (
+        "edge\t0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:443->443/tcp\n"
+        "api\t8000/tcp\nworker\t\nmail\t127.0.0.1:587->587/tcp, 25/tcp\n"
+    )
+    assert reh_checks.published_ports(listing) == {"edge": {80, 443}}
+
+
+@pytest.mark.parametrize(
+    ("text", "size"),
+    [("512B / 1GiB", 512), ("2KiB / 1GiB", 2048), ("1.5MiB / 1GiB", 1572864)],
+)
+def test_memory_use_is_read_in_bytes(text, size):
+    assert reh_checks.used_bytes(text) == size

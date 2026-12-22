@@ -957,6 +957,32 @@ def test_the_throwaway_registry_is_pinned_by_digest():
     )
 
 
+# The production rehearsal
+
+
+def rule_rehearsal_job(workflow: dict) -> None:
+    job = workflow["jobs"]["rehearsal"]
+    assert job["needs"] == "image"
+    # The workflow's read-only token, and nothing it builds leaves the runner.
+    assert "permissions" not in job and "if" not in job
+    assert job["timeout-minutes"] <= 20
+    assert {_action(step) for step in job["steps"]} <= {
+        "",
+        "actions/checkout",
+        "actions/download-artifact",
+    }
+    for step in job["steps"]:
+        assert not {"if", "continue-on-error"} & set(step), step
+        assert not re.search(r"docker (push|save)|\|\|", step.get("run", "")), step
+    # One place names the architecture: the server may turn out to be ARM.
+    assert job["strategy"]["matrix"]["arch"] == ["amd64"]
+    assert job["strategy"]["fail-fast"] is False
+
+
+def test_the_rehearsal_reads_and_publishes_nothing():
+    rule_rehearsal_job(_load(CI))
+
+
 # Base images
 
 DOCKERFILES = ("Dockerfile", "docker/postgres/Dockerfile")
