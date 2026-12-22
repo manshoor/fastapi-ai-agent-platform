@@ -1,6 +1,6 @@
 # RAG phase backlog
 
-Known faults in RAG and the assistant, and two other faults that affect launch, most serious
+Known faults in RAG and the assistant, and one sign-in fault that affects launch, most serious
 first. Line numbers are from commit `58c6ff1`.
 
 **Findings 1 and 2 must be fixed before `RAG_ENABLED` is turned on in production.**
@@ -142,9 +142,9 @@ Came with account deletion (PR 23). Does not affect launch: these routes are off
 - Where: `app/rag/router.py:220,227`, `app/assistant/router.py:178,185`
 - Case: with the flag off, these routes should answer 404. A request body that is not valid
   JSON gets 422 instead, because the body is read before the flag check. No data is read,
-  written or echoed. This affects the launch setup too.
-- Fix: return 404 for these paths at the edge proxy, or check the flag before reading the
-  body.
+  written or echoed. The production edge already answers 404 for these paths
+  (`docker/edge/nginx.prod.conf:182-192`), so launch is not affected.
+- Fix, for stacks without that edge: check the flag before reading the body.
 - Status: reproduced.
 
 ### 13. Prompt `assistant-v7` has no paid evaluation
