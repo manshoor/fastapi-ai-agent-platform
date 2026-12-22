@@ -49,6 +49,16 @@ def _read_env(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
 
 
+def _stack(state: Path) -> Path:
+    """The Compose file of the running release, saved by prod_deploy.py; else the checkout's."""
+    release = state / "release.env"
+    if release.exists() and (commit := _read_env(release).get("APP_COMMIT")):
+        saved = state / "releases" / commit / STACK.name
+        if saved.exists():
+            return saved
+    return STACK
+
+
 def _compose(config: Path, state: Path, overlays: list[Path], project: str) -> list[str]:
     command = ["docker", "compose", "--project-name", project]
     command += ["--env-file", str(config / "prod.env")]
@@ -56,7 +66,7 @@ def _compose(config: Path, state: Path, overlays: list[Path], project: str) -> l
     release = state / "release.env"
     if release.exists():
         command += ["--env-file", str(release)]
-    for file in [STACK, *overlays]:
+    for file in [_stack(state), *overlays]:
         command += ["-f", str(file)]
     return command
 
@@ -72,7 +82,8 @@ def _request(args: argparse.Namespace, domain: str) -> list[str]:
         request += ["--server", args.server]
     if args.action == "check":
         return [*request, "--dry-run"]
-    return [*request, "--keep-until-expiring"]
+    # --replace: certbot keeps a certificate that is not due, a staging one included.
+    return [*request, "--force-renewal" if args.replace else "--keep-until-expiring"]
 
 
 @contextmanager
@@ -117,6 +128,7 @@ def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
     parser.add_argument("action", choices=("check", "issue", "renew"))
     parser.add_argument("--agree-tos", action="store_true", help="accept Let's Encrypt's terms")
     parser.add_argument("--email", help="contact address for the certificate account")
+    parser.add_argument("--replace", action="store_true", help="issue even if not due")
     parser.add_argument("--server", help="another ACME directory, for the rehearsal")
     parser.add_argument("--overlay", type=Path, action="append", default=[])
     parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR)

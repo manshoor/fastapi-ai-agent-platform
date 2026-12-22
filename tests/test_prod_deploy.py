@@ -233,7 +233,7 @@ def test_the_order_of_a_deploy(dirs):
         "--no-deps api worker dispatcher mailer",
         "exec -T api python",
         "--force-recreate --no-deps edge",
-        "prod_smoke.py",
+        "prod_smoke.py --domain",
     ]
     positions = [server.index(needle) for needle in order]
     assert positions == sorted(positions)
@@ -281,7 +281,7 @@ def test_a_failed_migration_keeps_the_old_release(dirs):
     assert not server.ran("no-deps api")
 
 
-@pytest.mark.parametrize("failing", ["no-deps api", "exec -T api python", "prod_smoke.py"])
+@pytest.mark.parametrize("failing", ["no-deps api", "exec -T api python", "prod_smoke.py --domain"])
 def test_a_failure_after_the_migration_switches_the_app_back(dirs, failing):
     installed(dirs)
     server = Server(failing=failing)
@@ -293,7 +293,7 @@ def test_a_failure_after_the_migration_switches_the_app_back(dirs, failing):
     assert f"APP_COMMIT={OLD}" in server.environments[last_start]
 
 
-@pytest.mark.parametrize("failing", ["exec -T api python", "prod_smoke.py"])
+@pytest.mark.parametrize("failing", ["exec -T api python", "prod_smoke.py --domain"])
 def test_a_failed_first_install_is_taken_off_the_internet(dirs, failing):
     server = Server(failing=failing)
     assert act(dirs, server, "deploy", NEW) != 0
@@ -320,7 +320,7 @@ def test_a_failed_probe_never_starts_the_edge(dirs):
 
 @pytest.mark.parametrize(
     "failing",
-    [["prod_smoke.py", "prod_smoke.py"], ["no-deps api", "exec -T api python"]],
+    [["prod_smoke.py --domain", "prod_smoke.py --domain"], ["no-deps api", "exec -T api python"]],
 )
 def test_the_site_goes_offline_if_going_back_fails_too(dirs, failing, capsys):
     installed(dirs)
@@ -333,7 +333,7 @@ def test_the_site_goes_offline_if_going_back_fails_too(dirs, failing, capsys):
 
 
 def test_a_site_that_cannot_be_stopped_is_reported(dirs, capsys):
-    server = Server(failing=["prod_smoke.py", "stop edge api"])
+    server = Server(failing=["prod_smoke.py --domain", "stop edge api"])
     assert act(dirs, server, "deploy", NEW) != 0
     assert "could not stop" in capsys.readouterr().err
 
@@ -426,21 +426,23 @@ def stacks_used(server: Server, needle: str) -> list[str]:
 def test_the_way_back_uses_the_files_of_the_release_it_restores(dirs, action, target, running):
     """Not the checkout's: an older Compose file would drop a newer protection."""
     installed(dirs, running)
-    server = Server(head=target, failing="prod_smoke.py")
+    server = Server(head=target, failing="prod_smoke.py --domain")
     assert act(dirs, server, action, target) != 0
-    checkout = str(deploy["STACK"])
     first, back = stacks_used(server, "--no-deps api worker")
-    assert first == checkout
+    assert first == str(dirs[1] / "releases" / target / "compose.prod.yaml")
     saved = dirs[1] / "releases" / running
     assert back == str(saved / "compose.prod.yaml")
     assert (saved / "compose.prod.yaml").read_text() == f"# {running}:compose.prod.yaml\n"
     conf = saved / "docker" / "edge" / "nginx.prod.conf"
     assert conf.read_text() == f"# {running}:docker/edge/nginx.prod.conf\n"
+    # The restored release is judged by its own smoke test.
+    smokes = [c[1] for c in server.commands if c[-2:-1] == ["--domain"]]
+    assert smokes[-1] == str(saved / "scripts" / "prod_smoke.py")
 
 
 def test_a_failed_rollback_returns_to_the_newer_app(dirs):
     installed(dirs, NEW)
-    assert act(dirs, Server(head=OLD, failing="prod_smoke.py"), "rollback", OLD) != 0
+    assert act(dirs, Server(head=OLD, failing="prod_smoke.py --domain"), "rollback", OLD) != 0
     assert release(dirs[1])["APP_COMMIT"] == NEW
 
 
@@ -607,7 +609,7 @@ def test_a_stopped_first_install_says_what_to_run(dirs, capsys):
     server.signals = [("exec -T api python", signal.SIGTERM)]
     assert act(dirs, server, "deploy", NEW) != 0
     errors = capsys.readouterr().err
-    assert "offline" in errors and f"prod_deploy.py deploy {NEW}" in errors
+    assert "offline" in errors and f"deploy {NEW}" in errors and "prod_deploy.py" in errors
     assert not server.ran("--force-recreate")
 
 
@@ -735,6 +737,79 @@ def test_a_mail_value_the_mailer_would_not_take_is_refused(dirs, capsys, line):
     assert not server.ran("imagetools")
     errors = capsys.readouterr().err
     assert line.partition("=")[0] in errors and "example.test" not in errors
+
+
+def test_nothing_is_started_from_the_checkout(dirs):
+    """A later checkout must not change what a restarted edge serves."""
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    stacks = set(stacks_used(server, "docker compose --project-name"))
+    assert stacks == {str(dirs[1] / "releases" / NEW / "compose.prod.yaml")}
+
+
+def test_rollback_to_the_recorded_app_repairs_a_killed_switch(dirs):
+    installed(dirs, NEW)
+    server = Server(head=NEW)
+    assert act(dirs, server, "rollback", NEW) == 0
+    assert server.ran("--force-recreate --no-deps edge")
+
+
+def test_the_command_to_run_again_keeps_its_flags(dirs, capsys):
+    installed(dirs)
+    server = Server()
+    server.signals = [("release-check", signal.SIGINT)]
+    assert act(dirs, server, "deploy", NEW, "--postgres", "--recreate-stores") != 0
+    assert f"deploy {NEW} --postgres --recreate-stores" in capsys.readouterr().err
+
+
+def test_a_hang_up_stays_ignored_under_nohup(dirs):
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        server = Server()
+        server.signals = [("release-check", signal.SIGHUP)]
+        assert act(dirs, server, "deploy", NEW) == 0
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_git_keeps_the_terminal(monkeypatch):
+    """A key with a passphrase is asked for on the terminal."""
+    seen = {}
+
+    def record(command, **options):
+        seen[command[0]] = options.get("start_new_session", False)
+        return subprocess.CompletedProcess(command, 0, "")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    for name in ("git", "docker"):
+        deploy["_run"]([name, "x"])
+    assert seen == {"git": False, "docker": True}
+
+
+def test_the_hint_to_start_the_database_ignores_the_shell(dirs, capsys):
+    installed(dirs)
+    server = Server()
+    server.down = {"db"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert (
+        "env -i" in errors and "PATH=" in errors and f"releases/{OLD}/compose.prod.yaml" in errors
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["SMTP_TIMEOUT_SECONDS=31", "SMTP_TIMEOUT_SECONDS=0", "SMTP_TIMEOUT_SECONDS=ten"]
+    + ["MAIL_POLL_SECONDS=61", "MAIL_POLL_SECONDS=nan"]
+    + ["SMTP_USERNAME=m\u00fcller\nSMTP_PASSWORD=local-fake"],
+)
+def test_more_values_the_mailer_would_not_take(dirs, capsys, line):
+    (dirs[0] / "mail.env").write_text(f"{MAIL}{line}\n")
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("imagetools")
+    errors = capsys.readouterr().err
+    assert line.partition("=")[0] in errors and "local-fake" not in errors
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):

@@ -61,6 +61,7 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 FLOOR_LINE = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
 # What the services of a release need from its commit, to be started again later.
 RELEASE_FILES = ("compose.prod.yaml", "docker/edge/nginx.prod.conf", "docker/edge/install-cert.sh")
+RELEASE_FILES += ("scripts/prod_smoke.py",)
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
@@ -129,8 +130,11 @@ def _docker_environment() -> dict[str, str]:
 def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
     """stderr goes to the terminal; stdout is returned, or written to a private file."""
     # git and gh keep the caller's environment: a fetch may need its SSH agent.
-    # Its own session: a Ctrl-C or a hang-up must not kill a step half-way.
-    options = {"cwd": ROOT, "stdin": subprocess.DEVNULL, "start_new_session": True}
+    # Own session, so that Ctrl-C or a hang-up cannot kill a step half-way. Not git and gh:
+    # they may ask for a passphrase, and nothing has changed yet when they run.
+    options = {"cwd": ROOT, "stdin": subprocess.DEVNULL}
+    if command[0] in ("docker", sys.executable):
+        options["start_new_session"] = True
     if command[0] == "docker":
         # A command that outlives a killed script keeps the lock until it ends.
         options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
@@ -217,6 +221,9 @@ class _Stop:
 @contextmanager
 def _stop_signals(stop: _Stop) -> Iterator[None]:
     before = [signal.signal(number, stop) for number in STOP_SIGNALS]
+    # `nohup` asks for a hang-up to be ignored.
+    if before[STOP_SIGNALS.index(signal.SIGHUP)] == signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         yield
     finally:
@@ -300,6 +307,20 @@ class _Deployer:
         port = mail.get("SMTP_PORT", "587")
         if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
             raise DeployError("SMTP_PORT in mail.env must be a number from 1 to 65535")
+        for name, default, limit in (
+            ("SMTP_TIMEOUT_SECONDS", "10", 30),
+            ("MAIL_POLL_SECONDS", "2", 60),
+        ):
+            try:
+                seconds = float(mail.get(name, default))
+            except ValueError:
+                seconds = 0.0
+            # A NaN fails every comparison, so it is refused too.
+            if not 0 < seconds <= limit:
+                raise DeployError(f"{name} in mail.env must be above 0 and at most {limit}")
+        for name in ("SMTP_USERNAME", "SMTP_PASSWORD"):
+            if not mail.get(name, "").isascii():
+                raise DeployError(f"{name} in mail.env must be ASCII")
         if bool(mail.get("SMTP_USERNAME")) != bool(mail.get("SMTP_PASSWORD")):
             raise DeployError("set both SMTP_USERNAME and SMTP_PASSWORD in mail.env, or neither")
         if mail.get("SMTP_SECURITY", "starttls") not in ("starttls", "tls"):
@@ -321,7 +342,7 @@ class _Deployer:
         if self.run(["openssl", "verify", "-untrusted", certificate, certificate])[0]:
             raise DeployError(
                 "this server does not trust the certificate (a staging one?): "
-                "run scripts/prod_certs.py issue"
+                "run scripts/prod_certs.py issue --agree-tos --replace"
             )
 
     def _check_commit(self, commit: str) -> None:
@@ -440,7 +461,8 @@ class _Deployer:
         self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
         # Recreated: a checkout replaces the config file the old container still holds.
         self._up(release, "--force-recreate", "--no-deps", "edge")
-        self._ok([sys.executable, str(ROOT / "scripts" / "prod_smoke.py"), "--domain", self.domain])
+        script = self.stack.parent / "scripts" / "prod_smoke.py"
+        self._ok([sys.executable, str(script), "--domain", self.domain])
 
     def _take_offline(self) -> str:
         """Stop the edge and the app; says what happened."""
@@ -464,7 +486,8 @@ class _Deployer:
         """Serve the candidate; on failure go back to what release.env records."""
         # Fetched before anything is stopped: a failure here must change nothing.
         running = _read_release(self.current)
-        previous = self._files_of(running.app.commit) if running else STACK
+        candidate = self.stack
+        previous = self._files_of(running.app.commit) if running else candidate
         self.switching = True
         try:
             self._serve(self.candidate)
@@ -477,7 +500,7 @@ class _Deployer:
                 self.stack = previous
                 self._serve(self.current)
             except DeployError as again:
-                self.stack = STACK
+                self.stack = candidate
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
             raise DeployError(f"{error}. The previous app is running again") from None
@@ -488,10 +511,14 @@ class _Deployer:
         self._check_checkout(commit)
         self._check_host()
         running = _read_release(self.current)
+        self.stack = self._files_of(commit)
         if running and not self._is_ancestor(running.migrate.commit, commit):
             raise DeployError("older than the database schema: use rollback")
         if running and not self._database_runs(self.current):
-            start = shlex.join(self._command(self.current, "up", "--detach", "--no-deps", "db"))
+            self.stack = self._files_of(running.app.commit)
+            up = self._command(self.current, "up", "--detach", "--no-deps", "db")
+            clean = ["env", "-i", *(f"{k}={v}" for k, v in _docker_environment().items())]
+            start = shlex.join([*clean, *up])
             raise DeployError(
                 f"the database is not running, so it cannot be dumped. Start: {start}"
             )
@@ -534,8 +561,10 @@ class _Deployer:
         running = _read_release(self.current)
         if not running:
             raise DeployError("nothing is deployed")
-        if commit == running.app.commit or not self._is_ancestor(commit, running.app.commit):
-            raise DeployError("rollback goes to a commit older than the running app")
+        # The recorded commit itself: repairs a switch that a kill left half-way.
+        if not self._is_ancestor(commit, running.app.commit):
+            raise DeployError("rollback goes to the recorded app or an older commit")
+        self.stack = self._files_of(commit)
         self._prepare(replace(running, app=self._verified(IMAGE, commit)))
         self._switch()
 
@@ -597,7 +626,7 @@ def main(
         if deployer and deployer.stop.stopped and not deployer.switching:
             _say("The running app was not changed.", sys.stderr)
         if deployer and (deployer.stop.stopped or "offline" in str(error)):
-            again = f"sudo python3 scripts/prod_deploy.py {args.action} {args.commit}"
+            again = f"sudo python3 scripts/prod_deploy.py {shlex.join(argv)}"
             _say(f"Run again: {again}", sys.stderr)
         return 1
     _say(f"DONE: {args.action} {args.commit}", sys.stdout)

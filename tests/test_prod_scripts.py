@@ -301,6 +301,22 @@ def test_nothing_runs_while_a_deploy_holds_the_lock(tmp_path, capsys, action):
     assert "another" in capsys.readouterr().err
 
 
+def test_certificates_use_the_files_of_the_running_release(tmp_path):
+    """Not the checkout's: `issue` must not recreate the edge with another config."""
+    _, state = initialize(tmp_path)
+    (state / "release.env").write_text(f"APP_COMMIT={'a' * 40}\n")
+    saved = state / "releases" / ("a" * 40)
+    saved.mkdir(parents=True)
+    (saved / "compose.prod.yaml").touch()
+    _, commands = run(tmp_path, "issue", "--agree-tos")
+    assert commands[0][commands[0].index("-f") + 1] == str(saved / "compose.prod.yaml")
+
+
+def test_issue_can_replace_a_certificate_that_is_not_due(tmp_path):
+    _, commands = run(tmp_path, "issue", "--agree-tos", "--replace")
+    assert "--force-renewal" in commands[1] and "--keep-until-expiring" not in commands[1]
+
+
 def test_compose_reads_the_release_file_once_it_exists(tmp_path):
     _, state = initialize(tmp_path)
     _, commands = run(tmp_path, "renew")
