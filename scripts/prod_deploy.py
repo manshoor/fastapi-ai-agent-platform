@@ -59,6 +59,10 @@ MIN_FREE_BYTES = 5 * 1024**3
 KEPT_BACKUPS = 5
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
+# All of the caller's environment that a Docker command gets.
+DOCKER_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
+PROJECT = "fastapi-prod"
 
 # (command, file for its stdout) -> (exit code, stdout)
 _Runner = Callable[..., tuple[int, str]]
@@ -101,17 +105,24 @@ class _Release:
     postgres: _Pin
 
 
+def _docker_environment() -> dict[str, str]:
+    """The shell beats --env-file in Compose, so only these reach Docker."""
+    return {name: os.environ[name] for name in DOCKER_ENVIRONMENT if name in os.environ}
+
+
 def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
     """stderr goes to the terminal; stdout is returned, or written to a private file."""
+    # git and gh keep the caller's environment: a fetch may need its SSH agent.
+    options = {"cwd": ROOT, "stdin": subprocess.DEVNULL}
+    if command[0] == "docker":
+        options["env"] = _docker_environment()
     try:
         if output is None:
-            done = subprocess.run(
-                command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True
-            )
+            done = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
             return done.returncode, done.stdout
         handle = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
         with os.fdopen(handle, "wb") as file:
-            done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=file)
+            done = subprocess.run(command, stdout=file, **options)
         return done.returncode, ""
     except OSError as error:
         raise DeployError(f"cannot run {command[0]}: {error.strerror}") from None
@@ -156,9 +167,11 @@ def _write_release(path: Path, release: _Release) -> None:
 
 
 class _Deployer:
-    def __init__(self, config: Path, run: _Runner, fetch: _Fetcher, first_release: str) -> None:
+    def __init__(
+        self, config: Path, run: _Runner, fetch: _Fetcher, first_release: str, project: str
+    ) -> None:
         self.run, self.fetch, self.first_release = run, fetch, first_release
-        self.config = config
+        self.config, self.project = config, project
         try:
             env = _read_env(config / "prod.env")
             self.domain, self.state = env["DOMAIN"], Path(env["PROD_STATE_DIR"])
@@ -176,10 +189,16 @@ class _Deployer:
             raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
         return text
 
+    def _command(self, release: Path, *arguments: str) -> list[str]:
+        command = ["docker", "compose", "--project-name", self.project]
+        command += ["--env-file", str(self.config / "prod.env"), "--env-file", str(release)]
+        return [*command, "-f", str(STACK), *arguments]
+
     def _compose(self, release: Path, *arguments: str) -> str:
-        command = ["docker", "compose", "--env-file", str(self.config / "prod.env")]
-        command += ["--env-file", str(release), "-f", str(STACK), *arguments]
-        return self._ok(command)
+        return self._ok(self._command(release, *arguments))
+
+    def _containers(self, release: Path, service: str) -> list[str]:
+        return self._compose(release, "ps", "--all", "--quiet", service).split()
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self.run(["git", "merge-base", "--is-ancestor", older, newer])[0] == 0
@@ -291,9 +310,7 @@ class _Deployer:
         folder.mkdir(mode=PRIVATE_DIR, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         target = folder / f"before-{stamp}-{commit[:12]}.dump"
-        command = ["docker", "compose", "--env-file", str(self.config / "prod.env")]
-        command += ["--env-file", str(release), "-f", str(STACK)]
-        command += ["exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app"]
+        command = self._command(release, "exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app")
         # Private before the first byte: it holds every account.
         target.touch(mode=PRIVATE_FILE)
         try:
@@ -306,10 +323,25 @@ class _Deployer:
         for old in sorted(folder.glob("before-*.dump"))[:-KEPT_BACKUPS]:
             old.unlink()
 
+    def _check_running(self, release: Path) -> None:
+        """What runs must be what was verified: the reference and the content behind it."""
+        pins = _read_release(release)
+        for service in (*APP_SERVICES, "db"):
+            image = pins.postgres.image if service == "db" else pins.app.image
+            content = self._ok(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+            expected = [image, content.strip()]
+            containers = self._containers(release, service)
+            inspect = ["docker", "inspect", "--format", "{{.Config.Image}} {{.Image}}"]
+            if not containers or any(
+                self._ok([*inspect, container]).split() != expected for container in containers
+            ):
+                raise DeployError(f"{service} does not run the verified image")
+
     def _serve(self, release: Path) -> None:
         """Behind a stopped edge: start the app and probe sign-up. Then open and test."""
         self._compose(release, "stop", "edge")
         self._up(release, "--no-deps", *APP_SERVICES)
+        self._check_running(release)
         self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
         # Recreated: a checkout replaces the config file the old container still holds.
         self._up(release, "--force-recreate", "--no-deps", "edge")
@@ -397,6 +429,7 @@ def main(
     run: _Runner = _run,
     fetch: _Fetcher = _fetch,
     first_release: str = FIRST_RELEASE,
+    project: str = PROJECT,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--config-dir", type=Path, default=CONFIG_DIR)
@@ -409,7 +442,7 @@ def main(
     try:
         if not COMMIT.fullmatch(args.commit):
             raise DeployError("give the full 40-character commit")
-        deployer = _Deployer(args.config_dir, run, fetch, first_release)
+        deployer = _Deployer(args.config_dir, run, fetch, first_release, project)
         with _one_at_a_time(deployer.state):
             if args.action == "deploy":
                 deployer.deploy(args.commit, args.postgres)

@@ -288,6 +288,11 @@ def test_a_failed_step_stops_before_the_reload(tmp_path, failing, steps):
     assert not any("reload" in command for command in commands)
 
 
+def test_certificate_commands_name_the_project(tmp_path):
+    _, commands = run(tmp_path, "renew")
+    assert all(c[2:4] == ["--project-name", "fastapi-prod"] for c in commands)
+
+
 @pytest.mark.parametrize("action", [["check", "--agree-tos"], ["issue", "--agree-tos"], ["renew"]])
 def test_nothing_runs_while_a_deploy_holds_the_lock(tmp_path, capsys, action):
     _, state = initialize(tmp_path)

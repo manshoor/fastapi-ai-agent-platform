@@ -49,6 +49,9 @@ class Server:
         self.dirty = ""
         self.compose_version = "2.40.0"
         self.issuer = "issuer=C=US, O=Let's Encrypt, CN=E7"
+        # A container of this service runs another image than the release names.
+        self.wrong_service = ""
+        self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
         self.commands: list[list[str]] = []
         # The release file each compose command read, as it was at that moment.
         self.environments: list[str] = []
@@ -58,7 +61,8 @@ class Server:
 
     def run(self, command: list[str], output: Path | None = None) -> tuple[int, str]:
         self.commands.append(command)
-        self.environments.append(self._release_read(command))
+        read = self._release_read(command)
+        self.environments.append(read or (self.environments[-1] if self.environments else ""))
         line = " ".join(command)
         if self.failing and self.failing[0] in line:
             # Each failure happens once: switching back still works unless listed again.
@@ -87,7 +91,20 @@ class Server:
             return self.issuer + "\n"
         if line.startswith("docker compose version"):
             return self.compose_version + "\n"
+        if command[:2] == ["docker", "compose"] and "ps" in command:
+            return f"id-{command[-1]}\n"
+        if command[:2] == ["docker", "inspect"] and "{{.Config.Image}}" in line:
+            service = command[-1].removeprefix("id-")
+            name = "POSTGRES_IMAGE" if service == "db" else "APP_IMAGE"
+            image = self.wrong_image if service == self.wrong_service else self._pin(name)
+            return f"{image} sha256:{image[-8:]}\n"
+        if command[:3] == ["docker", "image", "inspect"]:
+            return f"sha256:{command[-1][-8:]}\n"
         return ""
+
+    def _pin(self, name: str) -> str:
+        values = [line for line in self.environments[-1].splitlines() if line.startswith(name)]
+        return values[-1].partition("=")[2]
 
     def code(self, command: list[str]) -> int:
         older, newer = command[-2:]
@@ -457,6 +474,41 @@ def test_no_release_starts_while_the_lock_is_held(dirs, action):
         server = Server()
         assert act(dirs, server, action, NEW) != 0
     assert server.commands == []
+
+
+@pytest.mark.parametrize("script", [deploy, certs], ids=["deploy", "certs"])
+def test_docker_sees_only_an_allowed_environment(tmp_path, monkeypatch, script):
+    """A shell variable beats --env-file: one image would be checked and another run."""
+    for name in ("APP_IMAGE", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "PROD_HTTP_PORT"):
+        monkeypatch.setenv(name, "from-the-shell")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/docker.sock")
+    docker = tmp_path / "docker"
+    docker.write_text(f'#!/bin/sh\nenv > "{tmp_path}/seen"\n')
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    script["_run"](["docker", "version"])
+    seen = (tmp_path / "seen").read_text()
+    assert "from-the-shell" not in seen
+    assert "DOCKER_HOST=unix:///run/docker.sock" in seen and "PATH=" in seen
+
+
+def test_every_compose_command_names_the_project_and_file(dirs):
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    composed = [c for c in server.commands if c[:2] == ["docker", "compose"] and "-f" in c]
+    assert composed
+    assert all(c[2:4] == ["--project-name", "fastapi-prod"] for c in composed)
+
+
+@pytest.mark.parametrize("service", ["api", "worker", "dispatcher", "mailer", "db"])
+def test_a_container_running_another_image_fails_the_deploy(dirs, capsys, service):
+    installed(dirs)
+    server = Server()
+    server.wrong_service = service
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert f"{service} does not run the verified image" in capsys.readouterr().err
+    # The edge is never opened in front of it, on the way back either.
+    assert not server.ran("--force-recreate --no-deps edge")
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):

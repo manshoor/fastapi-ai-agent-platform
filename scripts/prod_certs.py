@@ -14,6 +14,7 @@ Standard library only: it runs on the server's own Python.
 
 import argparse
 import fcntl
+import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -26,12 +27,21 @@ CONFIG_DIR = Path("/etc/fastapi")
 CERT_NAME = "edge"
 LINEAGE = f"/etc/letsencrypt/live/{CERT_NAME}"
 INSTALL = "/hooks/install-cert.sh"
+# All of the caller's environment that a Docker command gets.
+DOCKER_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
+PROJECT = "fastapi-prod"
 
 Runner = Callable[[list[str]], int]
 
 
+def _docker_environment() -> dict[str, str]:
+    """The shell beats --env-file in Compose, so only these reach Docker."""
+    return {name: os.environ[name] for name in DOCKER_ENVIRONMENT if name in os.environ}
+
+
 def _run(command: list[str]) -> int:
-    return subprocess.run(command, check=False).returncode
+    return subprocess.run(command, check=False, env=_docker_environment()).returncode
 
 
 def _read_env(path: Path) -> dict[str, str]:
@@ -39,8 +49,9 @@ def _read_env(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
 
 
-def _compose(config: Path, state: Path, overlays: list[Path]) -> list[str]:
-    command = ["docker", "compose", "--env-file", str(config / "prod.env")]
+def _compose(config: Path, state: Path, overlays: list[Path], project: str) -> list[str]:
+    command = ["docker", "compose", "--project-name", project]
+    command += ["--env-file", str(config / "prod.env")]
     # Written by the first deploy; the certificate can be issued before it.
     release = state / "release.env"
     if release.exists():
@@ -101,7 +112,7 @@ def _certificate(args: argparse.Namespace, compose: list[str], domain: str, run:
     return 0
 
 
-def main(argv: list[str], run: Runner = _run) -> int:
+def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("action", choices=("check", "issue", "renew"))
     parser.add_argument("--agree-tos", action="store_true", help="accept Let's Encrypt's terms")
@@ -118,7 +129,7 @@ def main(argv: list[str], run: Runner = _run) -> int:
     except (OSError, KeyError):
         parser.error("prod.env not found or incomplete: run scripts/init_prod_env.py first")
 
-    compose = _compose(args.config_dir, state, args.overlay)
+    compose = _compose(args.config_dir, state, args.overlay, project)
     with _lock(state) as held:
         if not held:
             print("FAIL: another deploy or certificate run holds the lock", file=sys.stderr)
