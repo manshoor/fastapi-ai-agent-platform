@@ -25,7 +25,7 @@ from app import tokens
 from app.config import RegistrationMode, Settings
 from app.db import get_session
 from app.invites import claim_invite, forget_address, is_usable, set_invite_user
-from app.mail.codes import EmailKind, queue_email, void_codes
+from app.mail.codes import EmailKind, drop_waiting_mail, queue_email, void_codes
 from app.models import Item, User
 from app.schemas import (
     AccountDeleteRequest,
@@ -264,6 +264,7 @@ async def change_password(
     await session.execute(update(User).where(User.id == owner_id).values(password_hash=new_hash))
     await tokens.revoke_all(session, owner_id)
     await void_codes(session, owner_id, EmailKind.RESET)
+    await drop_waiting_mail(session, owner_id, EmailKind.RESET)
     await session.commit()
     return _no_content()
 

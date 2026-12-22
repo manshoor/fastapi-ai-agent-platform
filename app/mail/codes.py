@@ -54,6 +54,19 @@ async def void_codes(session: AsyncSession, user_id: UUID, kind: EmailKind) -> N
     )
 
 
+async def drop_waiting_mail(session: AsyncSession, user_id: UUID, kind: EmailKind) -> None:
+    """Settle unsent mail so it brings no new code. It still counts for the hour."""
+    await session.execute(
+        update(EmailOutbox)
+        .where(
+            EmailOutbox.user_id == user_id,
+            EmailOutbox.kind == kind,
+            EmailOutbox.sent_at.is_(None),
+        )
+        .values(sent_at=func.clock_timestamp(), lease_token=None, lease_expires_at=None)
+    )
+
+
 async def issue_code(session: AsyncSession, user_id: UUID, kind: EmailKind) -> str:
     """A new code that replaces the account's earlier ones of this kind."""
     await void_codes(session, user_id, kind)

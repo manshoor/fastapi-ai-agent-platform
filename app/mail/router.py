@@ -17,7 +17,14 @@ from starlette.datastructures import State
 
 from app import tokens
 from app.db import get_session
-from app.mail.codes import EmailKind, code_owner, queue_email, spend_code, void_codes
+from app.mail.codes import (
+    EmailKind,
+    code_owner,
+    drop_waiting_mail,
+    queue_email,
+    spend_code,
+    void_codes,
+)
 from app.models import User
 from app.schemas import AcceptedResponse, CodeRequest, EmailRequest, ResetRequest
 from app.security import PasswordService, get_current_user_id, hold_user, lock_user
@@ -131,6 +138,7 @@ async def reset_password(payload: ResetRequest, request: Request, session: Sessi
     )
     await tokens.revoke_all(session, user_id)
     await void_codes(session, user_id, EmailKind.RESET)
+    await drop_waiting_mail(session, user_id, EmailKind.RESET)
     await clear_failures(session, user_id, FailureKind.PASSWORD)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

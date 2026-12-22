@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi import FastAPI
+from pydantic import BaseModel, model_validator
 from sqlalchemy import event, text
 
 from app.config import Settings
@@ -357,6 +358,78 @@ async def test_login_verified_before_a_reset_issues_nothing(
 # Mailer
 
 
+async def change_password(client: httpx.AsyncClient, owner: dict):
+    return await client.post(
+        "/api/v1/auth/password",
+        headers=owner["headers"],
+        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD},
+    )
+
+
+async def test_a_password_change_settles_waiting_reset_mail(app, client, account, outbox):
+    owner = await account()
+    await deliver(app)
+    await forgot(client, owner["email"])
+
+    assert (await change_password(client, owner)).status_code == 204
+
+    assert await deliver(app) == 0 and len(outbox) == 1
+    rows = await outbox_rows(app)
+    assert len(rows) == 2 and all(row.sent_at is not None for row in rows)
+
+
+async def test_a_reset_settles_waiting_reset_mail(app, client, account, outbox):
+    owner = await account()
+    await deliver(app)
+    code = await reset_code(app, client, outbox, owner["email"])
+    await forgot(client, owner["email"])
+
+    assert (await reset(client, code)).status_code == 204
+
+    assert await deliver(app) == 0 and len(outbox) == 2
+
+
+async def test_a_password_change_keeps_waiting_verification_mail(app, client, account, outbox):
+    owner = await account()
+
+    assert (await change_password(client, owner)).status_code == 204
+
+    assert await deliver(app) == 1 and len(outbox) == 1
+
+
+async def test_reset_mail_claimed_before_a_password_change_is_not_sent(
+    app, client, account, outbox, monkeypatch, caplog
+):
+    owner = await account()
+    await deliver(app)
+    await forgot(client, owner["email"])
+    prepare = worker._prepare
+
+    async def changed_first(session_factory, claim):
+        assert (await change_password(client, owner)).status_code == 204
+        return await prepare(session_factory, claim)
+
+    monkeypatch.setattr(worker, "_prepare", changed_first)
+    with caplog.at_level(logging.INFO, logger="app.mail"):
+        assert await once(app) is worker.Delivery.HANDLED
+
+    assert len(outbox) == 1
+    assert "Mail skipped kind=reset" in caplog.text
+
+
+async def test_mail_no_longer_needed_is_logged_as_skipped(app, account, outbox, caplog):
+    await account()
+    await query(app, "UPDATE users SET email_verified_at = clock_timestamp()")
+
+    with caplog.at_level(logging.INFO, logger="app.mail"):
+        assert await deliver(app) == 1
+
+    assert outbox == []
+    assert "Mail skipped kind=verify" in caplog.text and "Mail sent" not in caplog.text
+    (row,) = await outbox_rows(app)
+    assert row.sent_at is not None
+
+
 def failing_with(monkeypatch, error: Exception) -> list:
     attempted: list = []
 
@@ -626,6 +699,27 @@ def test_a_settings_error_names_settings_and_never_values(monkeypatch):
 
     assert all(name in message for name in ("SMTP_HOST", "SMTP_FROM", "SMTP_PORT"))
     assert "private-value" not in message and "not-a-port-secret" not in message
+
+
+def test_a_bad_database_url_prints_no_part_of_it(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://app:hunter2secret/db")
+
+    message = start_failure(monkeypatch, {"SMTP_HOST": "x", "SMTP_FROM": "a@example.com"})
+
+    assert message == "Mailer settings: DATABASE_URL must be a valid SQLAlchemy URL"
+
+
+def test_an_underlying_errors_text_is_never_printed(monkeypatch):
+    class Broken(BaseModel):
+        @model_validator(mode="after")
+        def fail(self):
+            raise ValueError("invalid literal: 'hunter2secret'")
+
+    monkeypatch.setattr(worker, "MailSettings", Broken)
+
+    message = start_failure(monkeypatch, {})
+
+    assert message == "Mailer settings: a combination of settings is invalid"
 
 
 def start_failure(monkeypatch, values: dict) -> str:

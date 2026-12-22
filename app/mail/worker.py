@@ -26,6 +26,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.dispatcher import install_stop_signals, wait_for_tick
+from app.config import SettingsRule
 from app.db import create_engine, create_session_factory
 from app.mail import smtp
 from app.mail.codes import CODE_LIFETIMES, EmailKind, issue_code
@@ -60,6 +61,11 @@ MAIL_TEXT = {
         "reset-password",
     ),
 }
+
+
+class SendResult(StrEnum):
+    SENT = "sent"
+    SKIPPED = "skipped"  # no longer needed
 
 
 class Delivery(StrEnum):
@@ -139,6 +145,9 @@ async def _prepare(session_factory: SessionFactory, claim: Claim) -> Mail | None
     async with session_factory() as session:
         if await lock_user(session, claim.user_id) is None:
             return None
+        # Under the lock: a password change may have settled the row since the claim.
+        if await session.scalar(select(EmailOutbox.id).where(*_mine(claim))) is None:
+            return None
         user = (
             await session.execute(
                 select(User.email, User.email_verified_at).where(User.id == claim.user_id)
@@ -186,15 +195,18 @@ def _body(settings: MailSettings, kind: EmailKind, code: str) -> str:
     return "\n".join(lines)
 
 
-async def _send(session_factory: SessionFactory, settings: MailSettings, claim: Claim) -> None:
+async def _send(
+    session_factory: SessionFactory, settings: MailSettings, claim: Claim
+) -> SendResult:
     """Build and send one mail; nothing is sent when it is no longer needed."""
     mail = await _prepare(session_factory, claim)
     if mail is None:
-        return
+        return SendResult.SKIPPED
     subject = MAIL_TEXT[claim.kind][0]
     body = _body(settings, claim.kind, mail.code)
     message = smtp.compose(settings, mail.recipient, subject, body)
     await asyncio.to_thread(smtp.send, settings, message)
+    return SendResult.SENT
 
 
 def _log_failure(error: Exception, claim: Claim) -> None:
@@ -213,7 +225,7 @@ async def deliver_once(session_factory: SessionFactory, settings: MailSettings) 
         return claim
 
     try:
-        await _send(session_factory, settings, claim)
+        result = await _send(session_factory, settings, claim)
     except smtp.RecipientRefused as error:
         # Kept and settled: it counts towards the hourly limit. No address, no server text.
         logger.warning("Mail refused kind=%s code=%s", claim.kind, error.code)
@@ -230,7 +242,7 @@ async def deliver_once(session_factory: SessionFactory, settings: MailSettings) 
         return Delivery.HANDLED
 
     await _settle(session_factory, claim, sent_at=func.clock_timestamp())
-    logger.info("Mail sent kind=%s", claim.kind)
+    logger.info("Mail %s kind=%s", result, claim.kind)
     return Delivery.HANDLED
 
 
@@ -280,12 +292,14 @@ async def run_mailer(settings: MailSettings) -> None:
 
 
 def _settings_problem(error: ValidationError) -> str:
-    """Which settings are wrong. Never their values."""
+    """Which settings are wrong, in fixed words. Never a value or another error's text."""
     problems = []
     for entry in error.errors(include_input=False, include_url=False):
         if not entry["loc"]:
-            # A rule over several settings: its message is ours and holds no value.
-            problems.append(entry["msg"].removeprefix("Value error, "))
+            # A rule over several settings: only our own rules have safe messages.
+            rule = entry.get("ctx", {}).get("error")
+            fallback = "a combination of settings is invalid"
+            problems.append(str(rule) if isinstance(rule, SettingsRule) else fallback)
             continue
         state = "missing" if entry["type"] == "missing" else "invalid"
         problems.append(f"{str(entry['loc'][0]).upper()} {state}")
