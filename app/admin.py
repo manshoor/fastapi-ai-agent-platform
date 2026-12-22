@@ -3,6 +3,7 @@
     invite create [--email ADDRESS] [--days N]
     invite list
     invite revoke ID
+    status
 
 Each group adds its own parser in `_parser` and sets `run`, an async function of
 (session, arguments) that returns the exit code. Only database settings are needed.
@@ -10,6 +11,7 @@ Each group adds its own parser in `_parser` and sets `run`, an async function of
 
 import argparse
 import asyncio
+import json
 import sys
 from datetime import timedelta
 from uuid import UUID
@@ -21,6 +23,7 @@ from app.config import DatabaseSettings
 from app.db import create_engine, create_session_factory
 from app.invites import create_invite, list_invites, revoke_invite
 from app.schemas import EmailRequest
+from app.status import read_status
 
 DEFAULT_INVITE_DAYS = 7
 MAX_INVITE_DAYS = 90
@@ -61,6 +64,13 @@ async def _revoke(session: AsyncSession, arguments: argparse.Namespace) -> int:
     return 0
 
 
+async def _status(session: AsyncSession, arguments: argparse.Namespace) -> int:
+    found = await read_status(session)
+    # One line: scripts/prod_status.py reads the last line of the output.
+    print(json.dumps(found))
+    return 1 if found["alerts"] else 0
+
+
 def _email(value: str) -> str:
     try:
         return str(EmailRequest(email=value).email)
@@ -88,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
     revoke = invite.add_parser("revoke", help="stop an unused invite")
     revoke.add_argument("id", type=UUID)
     revoke.set_defaults(run=_revoke)
+    groups.add_parser("status", help="queue ages and failures").set_defaults(run=_status)
     return parser
 
 

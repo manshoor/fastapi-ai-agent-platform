@@ -26,7 +26,7 @@ PRIVATE_DIR = 0o700
 PUBLIC_DIR = 0o755
 PRIVATE_FILE = 0o600
 PUBLIC_FILE = 0o644
-SECRET_FILES = ("prod.env", "openai.env", "mail.env", "restic.env")
+SECRET_FILES = ("prod.env", "openai.env", "mail.env", "restic.env", "status.env")
 PROD_ENV_KEYS = ("DOMAIN", "PROD_CONFIG_DIR", "PROD_STATE_DIR", "POSTGRES_PASSWORD", "JWT_SECRET")
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 DOMAIN = re.compile(rf"({LABEL}\.)+[a-z]{{2,63}}")
@@ -67,6 +67,16 @@ RESTIC_TEMPLATE = """\
 # RESTIC_PASSWORD=
 # AWS_ACCESS_KEY_ID=
 # AWS_SECRET_ACCESS_KEY=
+"""
+
+
+STATUS_TEMPLATE = """\
+# Read only by scripts/prod_status.py, exactly as typed: no quotes.
+# Who gets alert mail. Without it, problems are only in the journal.
+# ALERT_TO=
+# Optional: called after every run without a problem. An outside service that expects it
+# notices when the server, the timer or SMTP is down.
+# PING_URL=
 """
 
 
@@ -184,6 +194,7 @@ def initialize(config: Path, state: Path, domain: str) -> None:
     _write_new(config / "openai.env", OPENAI_TEMPLATE)
     _write_new(config / "mail.env", MAIL_TEMPLATE)
     _write_new(config / "restic.env", RESTIC_TEMPLATE)
+    _write_new(config / "status.env", STATUS_TEMPLATE)
 
     # An existing prod.env wins over --state-dir.
     saved = _read_env(config / "prod.env")
