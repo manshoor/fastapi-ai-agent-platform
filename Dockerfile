@@ -52,6 +52,7 @@ COPY --chown=app:app docker/postgres/Dockerfile ./docker/postgres/
 # Read by the production stack tests.
 COPY --chown=app:app compose.prod.yaml compose.restore-test.yaml ./
 COPY --chown=app:app docker/edge ./docker/edge
+COPY --chown=app:app docker/systemd ./docker/systemd
 # Read by the GitOps script tests.
 COPY --chown=app:app deploy ./deploy
 RUN uv sync --locked --no-editable \

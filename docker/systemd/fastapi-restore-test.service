@@ -1,0 +1,9 @@
+[Unit]
+Description=Prove that the latest backup restores
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_restore_test.py
+TimeoutStartSec=2h

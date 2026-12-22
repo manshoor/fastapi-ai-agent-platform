@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the certificate
+
+[Timer]
+OnCalendar=*-*-* 05,17:00:00 UTC
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the certificate
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_certs.py renew
+TimeoutStartSec=30min

@@ -1,0 +1,9 @@
+[Unit]
+Description=Drop old backups and check the repository
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_backup.py prune
+TimeoutStartSec=3h

@@ -62,6 +62,10 @@ FLOOR_LINE = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
 # What the services of a release need from its commit, to be started again later.
 RELEASE_FILES = ("compose.prod.yaml", "docker/edge/nginx.prod.conf", "docker/edge/install-cert.sh")
 RELEASE_FILES += ("scripts/prod_smoke.py",)
+# The timers run these from <state>/current, whatever is checked out.
+RELEASE_FILES += ("compose.restore-test.yaml", "scripts/init_prod_env.py", "scripts/prod_certs.py")
+RELEASE_FILES += ("scripts/prod_deploy.py", "scripts/prod_backup.py", "scripts/prod_status.py")
+RELEASE_FILES += ("scripts/prod_restore_test.py", "scripts/prod_restore.sql")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
@@ -519,6 +523,14 @@ class _Deployer:
                 raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
             raise DeployError(f"{error}. The previous app is running again") from None
         self.candidate.replace(self.current)
+        self._point_current(self.stack.parent)
+
+    def _point_current(self, release: Path) -> None:
+        """<state>/current: the saved files of what runs, renamed into place."""
+        scratch = self.state / "current.tmp"
+        scratch.unlink(missing_ok=True)
+        scratch.symlink_to(release.relative_to(self.state))
+        scratch.replace(self.state / "current")
 
     def deploy(self, commit: str, options: argparse.Namespace) -> None:
         self._check_commit(commit)
