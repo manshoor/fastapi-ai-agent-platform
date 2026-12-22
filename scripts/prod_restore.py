@@ -101,6 +101,7 @@ class _Restorer(deploy["_Deployer"]):
         if manifest["head"] not in self._compose(self.candidate, *command).split():
             raise DeployError("the backup's schema is newer than this release: use a newer commit")
         digest = manifest["sha256"]
+        deploy["_say"](f"Restoring the backup made {manifest['created']}", sys.stdout)
         # A stopped database of this server is started as recorded and looked into first.
         looked = self.current if self.current.exists() else self.candidate
         if self.current.exists() and not self._database_runs(self.current):

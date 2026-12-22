@@ -272,12 +272,15 @@ def _stamp(state: Path, created: str) -> None:
 
 def _upload_one(stack, folder: Path) -> None:
     inside = f"/backups/nightly/{folder.name}"
-    restic(stack, "backup", "--tag", TAG, "--host", HOST, inside)
+    created = json.loads((folder / MANIFEST).read_text())["created"]
+    # The dump's own time (restic runs in UTC): kept dumps can go out in any order, and
+    # `latest` still means the newest data.
+    moment = datetime.fromisoformat(created).strftime("%Y-%m-%d %H:%M:%S")
+    restic(stack, "backup", "--tag", TAG, "--host", HOST, "--time", moment, inside)
     # Removed only once the repository itself lists it.
     listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--path", inside)
     if not json.loads(listed.strip().splitlines()[-1]):
         raise DeployError("the repository does not list the upload: the dump is kept")
-    created = json.loads((folder / MANIFEST).read_text())["created"]
     shutil.rmtree(folder)
     _stamp(stack.state, created)
 

@@ -136,6 +136,11 @@ DIGEST = hashlib.sha256(b"PGDMP-local-fake").hexdigest()
 LOADED = f"restore:{DIGEST}:2026-12-22T00:00:00+00:00"
 
 
+def test_the_age_of_the_backup_is_printed(dirs, capsys):  # noqa: F811
+    assert act(dirs, Restoring(dirs[1]), "latest") == 0
+    assert "made 2026-12-22T00:00:00+00:00" in capsys.readouterr().out
+
+
 def test_a_load_that_failed_is_loaded_again(dirs, capsys):  # noqa: F811
     server = Restoring(dirs[1], failing="pg_restore")
     assert act(dirs, server, "latest") != 0

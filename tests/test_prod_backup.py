@@ -156,6 +156,19 @@ def test_one_folder_that_cannot_be_uploaded_does_not_block_the_rest(dirs):
     assert pending(dirs[1]) == [old]
 
 
+def test_a_snapshot_has_the_time_of_its_dump(dirs):
+    """`latest` and retention follow the data's age, whatever order uploads run in."""
+    act(dirs, Server(failing="restic backup"))
+    (old,) = pending(dirs[1])
+    manifest = json.loads((old / "manifest.json").read_text())
+    manifest["created"] = "2020-01-02T03:04:05.123456+00:00"
+    (old / "manifest.json").write_text(json.dumps(manifest))
+    server = Server()
+    assert act(dirs, server) == 0
+    uploads = [c for c in server.commands if "backup" in c and c[-1].endswith(old.name)]
+    assert uploads[0][uploads[0].index("--time") + 1] == "2020-01-02 03:04:05"
+
+
 def test_the_stamp_is_the_age_of_the_newest_uploaded_backup(dirs):
     assert act(dirs, Server()) == 0
     newest = (dirs[1] / "backup.ok").stat().st_mtime
