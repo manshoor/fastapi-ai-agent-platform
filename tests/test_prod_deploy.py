@@ -3,10 +3,13 @@
 import ast
 import fcntl
 import json
+import os
 import shutil
+import signal
 import ssl
 import stat
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +55,8 @@ class Server:
         # A container of this service runs another image than the release names.
         self.wrong_service = ""
         self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
+        # (a part of a command, the signal that arrives while it runs)
+        self.signals: list[tuple[str, signal.Signals]] = []
         self.commands: list[list[str]] = []
         # The release file each compose command read, as it was at that moment.
         self.environments: list[str] = []
@@ -64,6 +69,8 @@ class Server:
         read = self._release_read(command)
         self.environments.append(read or (self.environments[-1] if self.environments else ""))
         line = " ".join(command)
+        if self.signals and self.signals[0][0] in line:
+            os.kill(os.getpid(), self.signals.pop(0)[1])
         if self.failing and self.failing[0] in line:
             # Each failure happens once: switching back still works unless listed again.
             self.failing.pop(0)
@@ -509,6 +516,109 @@ def test_a_container_running_another_image_fails_the_deploy(dirs, capsys, servic
     assert f"{service} does not run the verified image" in capsys.readouterr().err
     # The edge is never opened in front of it, on the way back either.
     assert not server.ran("--force-recreate --no-deps edge")
+
+
+# After each of these the script has another command to run.
+STEPS = ["attestation verify", " pull", "release-check", "pg_dump", "topic-init"]
+STEPS += ["no-deps migrate", " stop edge", "no-deps api worker", "exec -T api python"]
+STEPS += ["--force-recreate"]
+STOPS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+
+
+@pytest.fixture
+def no_redirect(monkeypatch):
+    """After a hang-up the script points its output at a log: not pytest's."""
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+
+
+@pytest.mark.parametrize("stop", STOPS, ids=lambda s: s.name)
+@pytest.mark.parametrize("step", STEPS)
+def test_a_stopped_deploy_leaves_the_site_up(dirs, capsys, no_redirect, step, stop):
+    installed(dirs)
+    server = Server()
+    server.signals = [(step, stop)]
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert f"stopped by {stop.name}" in errors and f"deploy {NEW}" in errors
+    edge = [line for line in server.lines() if line.endswith((" edge",))]
+    # Either the edge was never stopped, or it was started again.
+    assert not edge or "--force-recreate" in edge[-1]
+    assert release(dirs[1])["APP_COMMIT"] == OLD
+
+
+def test_a_second_signal_does_not_cut_the_way_back(dirs, no_redirect):
+    installed(dirs)
+    server = Server()
+    # The second one arrives while the previous app is being put back.
+    server.signals = [("no-deps api worker", signal.SIGINT), ("exec -T api python", signal.SIGINT)]
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert "--force-recreate" in [line for line in server.lines() if line.endswith(" edge")][-1]
+
+
+def test_a_stopped_first_install_says_what_to_run(dirs, capsys):
+    server = Server()
+    server.signals = [("exec -T api python", signal.SIGTERM)]
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "offline" in errors and f"prod_deploy.py deploy {NEW}" in errors
+    assert not server.ran("--force-recreate")
+
+
+def test_the_signal_handlers_are_put_back(dirs):
+    before = [signal.getsignal(stop) for stop in STOPS]
+    installed(dirs)
+    assert [signal.getsignal(stop) for stop in STOPS] == before
+
+
+def backups(state: Path) -> list[str]:
+    return sorted(path.name for path in (state / "backups").iterdir())
+
+
+class Cut(Server):
+    """Dies half-way through a dump, as a kill or a full disk would end it."""
+
+    def run(self, command, output=None):
+        if output:
+            output.write_bytes(b"half")
+            raise KeyboardInterrupt
+        return super().run(command, output)
+
+
+def test_a_cut_dump_is_never_kept(dirs):
+    installed(dirs)
+    before = backups(dirs[1])
+    with pytest.raises(KeyboardInterrupt):
+        act(dirs, Cut(), "deploy", NEW)
+    assert backups(dirs[1]) == before
+
+
+def test_a_dump_left_by_a_kill_is_removed(dirs):
+    installed(dirs)
+    left = dirs[1] / "backups" / "before-20000101T000000-000000000000.dump.partial"
+    left.write_bytes(b"half")
+    assert act(dirs, Server(), "deploy", NEW) == 0
+    assert not left.exists()
+
+
+def fake_docker(tmp_path, monkeypatch, body: str) -> None:
+    docker = tmp_path / "docker"
+    docker.write_text(f"#!{sys.executable}\nimport os, time\n{body}\n")
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+
+def test_a_terminal_signal_does_not_reach_the_commands(tmp_path, monkeypatch):
+    fake_docker(tmp_path, monkeypatch, "print(os.getsid(0))")
+    code, session = deploy["_run"](["docker", "version"])
+    assert code == 0 and int(session) != os.getsid(0)
+
+
+def test_a_command_that_outlives_a_kill_keeps_the_lock(tmp_path, monkeypatch):
+    fake_docker(tmp_path, monkeypatch, "os.fork() == 0 and (os.close(1), time.sleep(3))")
+    with deploy["_one_at_a_time"](tmp_path):
+        assert deploy["_run"](["docker", "version"])[0] == 0
+    with open(tmp_path / "deploy.lock") as lock, pytest.raises(BlockingIOError):
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):

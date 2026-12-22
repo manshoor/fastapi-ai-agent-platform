@@ -25,17 +25,19 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import urllib.request
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from runpy import run_path
+from typing import TextIO
 
 # The first commit allowed to run in production: the one that has invite-only sign-up, the
 # item cap and the daily rewrite limits. Empty refuses every deploy and rollback.
@@ -57,6 +59,10 @@ MIN_ENGINE = (25, 0)
 MIN_COMPOSE = (2, 30)
 MIN_FREE_BYTES = 5 * 1024**3
 KEPT_BACKUPS = 5
+# Ctrl-C, `kill` and a dropped SSH session.
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# The lock file's descriptor while held, for Docker commands to inherit.
+_HELD: list[int] = []
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
 # All of the caller's environment that a Docker command gets.
@@ -113,9 +119,11 @@ def _docker_environment() -> dict[str, str]:
 def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
     """stderr goes to the terminal; stdout is returned, or written to a private file."""
     # git and gh keep the caller's environment: a fetch may need its SSH agent.
-    options = {"cwd": ROOT, "stdin": subprocess.DEVNULL}
+    # Its own session: a Ctrl-C or a hang-up must not kill a step half-way.
+    options = {"cwd": ROOT, "stdin": subprocess.DEVNULL, "start_new_session": True}
     if command[0] == "docker":
-        options["env"] = _docker_environment()
+        # A command that outlives a killed script keeps the lock until it ends.
+        options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
     try:
         if output is None:
             done = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
@@ -166,6 +174,46 @@ def _write_release(path: Path, release: _Release) -> None:
     scratch.replace(path)
 
 
+class _Stop:
+    """A stop signal becomes a failed step, so that the usual way back runs."""
+
+    def __init__(self, state: Path) -> None:
+        self.log = state / "deploy.log"
+        self.pending = ""
+        self.stopped = ""
+
+    def __call__(self, number: int, frame: object) -> None:
+        self.pending = signal.Signals(number).name
+        if number == signal.SIGHUP:
+            # The terminal is gone: writing to it would fail the commands still to run.
+            log = os.open(self.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, PRIVATE_FILE)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+        with suppress(OSError):
+            os.write(2, f"{self.pending}: finishing the current step first\n".encode())
+
+    def ignore(self) -> None:
+        """From here on the way back runs to its end."""
+        for number in STOP_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        self.stopped, self.pending = self.stopped or self.pending, ""
+
+    def check(self) -> None:
+        if self.pending:
+            self.ignore()
+            raise DeployError(f"stopped by {self.stopped}")
+
+
+@contextmanager
+def _stop_signals(stop: _Stop) -> Iterator[None]:
+    before = [signal.signal(number, stop) for number in STOP_SIGNALS]
+    try:
+        yield
+    finally:
+        for number, handler in zip(STOP_SIGNALS, before, strict=True):
+            signal.signal(number, handler)
+
+
 class _Deployer:
     def __init__(
         self, config: Path, run: _Runner, fetch: _Fetcher, first_release: str, project: str
@@ -177,12 +225,15 @@ class _Deployer:
             self.domain, self.state = env["DOMAIN"], Path(env["PROD_STATE_DIR"])
         except (OSError, KeyError):
             raise DeployError("prod.env not found: run scripts/init_prod_env.py first") from None
+        self.stop = _Stop(self.state)
+        self.switching = False
         self.current = self.state / "release.env"
         self.candidate = self.state / "release.next.env"
 
     # Commands
 
     def _ok(self, command: list[str], output: Path | None = None) -> str:
+        self.stop.check()
         code, text = self.run(command, output)
         if code:
             # Compose commands carry long paths: name the last few words.
@@ -311,15 +362,19 @@ class _Deployer:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         target = folder / f"before-{stamp}-{commit[:12]}.dump"
         command = self._command(release, "exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app")
+        # Named only when complete: a cut one is never counted or restored.
+        for left in folder.glob("*.partial"):
+            left.unlink()
+        partial = target.with_name(target.name + ".partial")
         # Private before the first byte: it holds every account.
-        target.touch(mode=PRIVATE_FILE)
+        partial.touch(mode=PRIVATE_FILE)
         try:
-            self._ok(command, target)
-            if not target.stat().st_size:
+            self._ok(command, partial)
+            if not partial.stat().st_size:
                 raise DeployError("the backup is empty")
-        except DeployError:
-            target.unlink(missing_ok=True)
-            raise
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
         for old in sorted(folder.glob("before-*.dump"))[:-KEPT_BACKUPS]:
             old.unlink()
 
@@ -357,9 +412,11 @@ class _Deployer:
 
     def _switch(self) -> None:
         """Serve the candidate; on failure go back to what release.env records."""
+        self.switching = True
         try:
             self._serve(self.candidate)
         except DeployError as error:
+            self.stop.ignore()
             if not self.current.exists():
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Nothing to go back to: {outcome}") from None
@@ -420,8 +477,21 @@ def _one_at_a_time(state: Path) -> Iterator[None]:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise DeployError("another deploy or certificate run holds the lock") from None
-        yield
+            raise DeployError(
+                "another deploy or certificate run holds the lock, "
+                "or a command of a killed one is still running"
+            ) from None
+        _HELD.append(lock.fileno())
+        try:
+            yield
+        finally:
+            _HELD.remove(lock.fileno())
+
+
+def _say(line: str, stream: TextIO) -> None:
+    # After a hang-up the terminal is gone.
+    with suppress(OSError):
+        print(line, file=stream, flush=True)
 
 
 def main(
@@ -439,19 +509,25 @@ def main(
     deploy.add_argument("--postgres", action="store_true", help="also move the database image")
     actions.add_parser("rollback").add_argument("commit")
     args = parser.parse_args(argv)
+    deployer = None
     try:
         if not COMMIT.fullmatch(args.commit):
             raise DeployError("give the full 40-character commit")
         deployer = _Deployer(args.config_dir, run, fetch, first_release, project)
-        with _one_at_a_time(deployer.state):
+        with _one_at_a_time(deployer.state), _stop_signals(deployer.stop):
             if args.action == "deploy":
                 deployer.deploy(args.commit, args.postgres)
             else:
                 deployer.rollback(args.commit)
     except (DeployError, OSError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
+        _say(f"FAIL: {error}", sys.stderr)
+        if deployer and deployer.stop.stopped and not deployer.switching:
+            _say("The running app was not changed.", sys.stderr)
+        if deployer and (deployer.stop.stopped or "offline" in str(error)):
+            again = f"sudo python3 scripts/prod_deploy.py {args.action} {args.commit}"
+            _say(f"Run again: {again}", sys.stderr)
         return 1
-    print(f"DONE: {args.action} {args.commit}")
+    _say(f"DONE: {args.action} {args.commit}", sys.stdout)
     return 0
 
 
