@@ -26,6 +26,8 @@ PRIVATE_DIR = 0o700
 PUBLIC_DIR = 0o755
 PRIVATE_FILE = 0o600
 PUBLIC_FILE = 0o644
+SECRET_FILES = ("prod.env", "openai.env", "mail.env")
+PROD_ENV_KEYS = ("DOMAIN", "PROD_CONFIG_DIR", "PROD_STATE_DIR", "POSTGRES_PASSWORD", "JWT_SECRET")
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 DOMAIN = re.compile(rf"({LABEL}\.)+[a-z]{{2,63}}")
 # State folders and their modes. nginx's unprivileged worker reads acme and edge.
@@ -132,12 +134,35 @@ def unknown_mail_names(text: str) -> list[str]:
     return found
 
 
+def _check_existing(config: Path, domain: str) -> None:
+    """Refuse what an earlier run or a hand edit left unsafe, before writing anything."""
+    for name in SECRET_FILES:
+        path = config / name
+        if path.exists() and (mode := stat.S_IMODE(path.stat().st_mode)) != PRIVATE_FILE:
+            raise ValueError(f"{path} has mode {mode:o}, must be 600")
+
+    path = config / "prod.env"
+    if not path.exists():
+        return
+    saved = _read_env(path)
+    if missing := [key for key in PROD_ENV_KEYS if not saved.get(key)]:
+        raise ValueError(
+            f"{path} has no {', '.join(missing)}: restore it from your copy. "
+            "Remove it only if nothing was ever deployed: new secrets do not open an old database."
+        )
+    if saved["DOMAIN"] != domain:
+        raise ValueError(
+            f"{path} is for {saved['DOMAIN']}, not {domain}: this script does not change domains."
+        )
+
+
 def initialize(config: Path, state: Path, domain: str) -> None:
     # Checked before anything is created: it goes into the nginx config.
     if not DOMAIN.fullmatch(domain):
         raise ValueError("the domain must be a full lowercase host name, such as api.example.com")
 
     _make_dir(config, PRIVATE_DIR)
+    _check_existing(config, domain)
     env = [
         "# Written by scripts/init_prod_env.py. Secrets: never copy them off the server.",
         f"DOMAIN={domain}",
@@ -150,7 +175,7 @@ def initialize(config: Path, state: Path, domain: str) -> None:
     _write_new(config / "openai.env", OPENAI_TEMPLATE)
     _write_new(config / "mail.env", MAIL_TEMPLATE)
 
-    # An existing prod.env wins over the arguments.
+    # An existing prod.env wins over --state-dir.
     saved = _read_env(config / "prod.env")
     domain, state = saved["DOMAIN"], Path(saved["PROD_STATE_DIR"])
     _make_dir(state, PUBLIC_DIR)

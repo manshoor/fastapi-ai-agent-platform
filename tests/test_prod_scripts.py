@@ -85,8 +85,42 @@ def test_a_second_run_changes_nothing(tmp_path):
     config, state = initialize(tmp_path)
     (config / "openai.env").write_text("OPENAI_API_KEY=typed-by-the-user\n")
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    initialize(tmp_path, "other.example.test")
+    initialize(tmp_path)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+def files(folder: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_another_domain_is_refused(tmp_path):
+    initialize(tmp_path)
+    before = files(tmp_path)
+    with pytest.raises(ValueError, match=f"{DOMAIN}.*other.example.test"):
+        initialize(tmp_path, "other.example.test")
+    assert files(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["prod.env", "openai.env", "mail.env"])
+@pytest.mark.parametrize("bits", [0o644, 0o640, 0o400])
+def test_a_secret_file_with_another_mode_is_refused(tmp_path, name, bits):
+    config, _ = initialize(tmp_path)
+    (config / name).chmod(bits)
+    with pytest.raises(ValueError, match=f"{name} has mode {bits:o}"):
+        initialize(tmp_path)
+    assert mode(config / name) == bits
+
+
+@pytest.mark.parametrize("text", ["", "# only a comment\n", "DOMAIN=api.example.test\n"])
+def test_an_empty_or_cut_prod_env_is_named(tmp_path, text):
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    (config / "prod.env").touch(mode=0o600)
+    (config / "prod.env").write_text(text)
+    with pytest.raises(ValueError, match="prod.env has no"):
+        initialize(tmp_path)
+    assert (config / "prod.env").read_text() == text
+    assert not (tmp_path / "state").exists()
 
 
 def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
@@ -273,19 +307,62 @@ def test_compose_reads_the_release_file_once_it_exists(tmp_path):
     assert str(state / "release.env") in commands[0]
 
 
-def test_certbot_hook_replaces_both_files(tmp_path):
+def pair(folder: Path, name: str) -> None:
+    folder.mkdir()
+    command = ["openssl", "req", "-x509", "-nodes", "-days", "1", "-subj", f"/CN={name}"]
+    command += ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
+    command += ["-keyout", folder / "privkey.pem", "-out", folder / "fullchain.pem"]
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def install(lineage: Path, target: Path, path: Path | None = None) -> int:
+    env = {**os.environ, "RENEWED_LINEAGE": str(lineage), "TLS_DIR": str(target)}
+    if path:
+        env["PATH"] = f"{path}{os.pathsep}{env['PATH']}"
+    command = ["sh", ROOT / "docker" / "edge" / "install-cert.sh"]
+    return subprocess.run(command, env=env, capture_output=True, check=False).returncode
+
+
+def installed_and_new(tmp_path: Path) -> tuple[Path, Path]:
     lineage, target = tmp_path / "lineage", tmp_path / "tls"
-    lineage.mkdir()
-    target.mkdir()
-    for name in ("fullchain.pem", "privkey.pem"):
-        (lineage / name).write_text(f"new {name}")
-        (target / name).write_text("old")
-    subprocess.run(
-        ["sh", ROOT / "docker" / "edge" / "install-cert.sh"],
-        check=True,
-        env={**os.environ, "RENEWED_LINEAGE": str(lineage), "TLS_DIR": str(target)},
-    )
-    assert (target / "fullchain.pem").read_text() == "new fullchain.pem"
-    assert (target / "privkey.pem").read_text() == "new privkey.pem"
+    pair(lineage, "new")
+    pair(target, "old")
+    return lineage, target
+
+
+def test_certbot_hook_replaces_both_files(tmp_path):
+    lineage, target = installed_and_new(tmp_path)
+    assert install(lineage, target) == 0
+    assert files(target) == {target / path.name: data for path, data in files(lineage).items()}
     assert mode(target / "privkey.pem") == 0o600
-    assert sorted(path.name for path in target.iterdir()) == ["fullchain.pem", "privkey.pem"]
+
+
+@pytest.mark.parametrize("broken", ["another key", "not a key", "not a certificate", "no key"])
+def test_a_bad_pair_is_refused_and_the_old_one_kept(tmp_path, broken):
+    lineage, target = installed_and_new(tmp_path)
+    if broken == "another key":
+        pair(tmp_path / "third", "third")
+        (tmp_path / "third" / "privkey.pem").replace(lineage / "privkey.pem")
+    elif broken == "not a key":
+        (lineage / "privkey.pem").write_text("cut")
+    elif broken == "not a certificate":
+        (lineage / "fullchain.pem").write_text("cut")
+    else:
+        (lineage / "privkey.pem").unlink()
+    before = files(target)
+    assert install(lineage, target) != 0
+    assert files(target) == before
+
+
+def test_an_install_that_fails_half_way_keeps_the_old_pair(tmp_path):
+    """The first rename fails: the second must not run."""
+    lineage, target = installed_and_new(tmp_path)
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "mv").write_text(
+        '#!/bin/sh\ncase "$*" in *fullchain*) exit 1 ;; esac\nexec /bin/mv "$@"\n'
+    )
+    (shim / "mv").chmod(0o755)
+    before = files(target)
+    assert install(lineage, target, shim) != 0
+    assert files(target) == before

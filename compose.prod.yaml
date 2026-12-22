@@ -64,8 +64,9 @@ services:
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    # The master chowns its temp folders, starts workers as nginx and reads the 0600 key.
-    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, NET_BIND_SERVICE]
+    # The master chowns its temp folders and starts the workers as nginx. It owns the key,
+    # and Docker lets a container bind ports 80 and 443 without a capability.
+    cap_add: [CHOWN, SETUID, SETGID]
     mem_limit: 128m
     restart: unless-stopped
     volumes:
@@ -133,7 +134,10 @@ services:
     logging: *logging
 
   db:
+    <<: *hardening
     image: ${POSTGRES_IMAGE:-release.invalid/postgres:unset}
+    # Its own user from the start: the entrypoint needs no capability to change to it.
+    user: postgres
     command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=512MB"]
     environment:
       POSTGRES_DB: app
@@ -152,9 +156,10 @@ services:
       timeout: 3s
       retries: 30
       start_period: 10s
-    logging: *logging
 
   redis:
+    <<: *hardening
+    user: redis
     image: redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
     command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "no", "--save", ""]
     networks: [cache]
@@ -165,9 +170,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 15
-    logging: *logging
 
   kafka:
+    <<: *hardening
     image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
     environment:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
@@ -201,9 +206,9 @@ services:
       start_period: 60s
       timeout: 15s
       retries: 5
-    logging: *logging
 
   topic-init:
+    <<: *hardening
     image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
     environment:
       KAFKA_HEAP_OPTS: -Xmx128m
@@ -221,7 +226,6 @@ services:
     networks: [queue]
     mem_limit: 512m
     restart: "no"
-    logging: *logging
 
   # An image that does not know these settings would ignore them and run open: sign-up
   # without invites, rewrites without a daily limit. api and worker wait for this check.

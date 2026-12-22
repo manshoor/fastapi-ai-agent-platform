@@ -151,12 +151,27 @@ def test_openai_key_reaches_only_the_worker():
 
 
 @pytest.mark.parametrize(
-    "name", ["api", "dispatcher", "worker", "mailer", "migrate", "release-check"]
+    "name",
+    ["api", "dispatcher", "worker", "mailer", "migrate", "release-check"]
+    + ["db", "redis", "kafka", "topic-init"],
 )
 def test_app_containers_hold_no_privileges(name):
     body = services()[name]
     assert body["cap_drop"] == ["ALL"]
     assert body["security_opt"] == ["no-new-privileges:true"]
+
+
+def test_stores_start_as_their_own_user():
+    """With no capability, an entrypoint that starts as root cannot step down."""
+    assert services()["db"]["user"] == "postgres"
+    assert services()["redis"]["user"] == "redis"
+
+
+def test_the_edge_adds_back_only_what_nginx_needs():
+    body = services()["edge"]
+    assert body["cap_drop"] == ["ALL"] and body["read_only"]
+    assert body["security_opt"] == ["no-new-privileges:true"]
+    assert sorted(body["cap_add"]) == ["CHOWN", "SETGID", "SETUID"]
 
 
 def test_secrets_have_no_fixed_values():

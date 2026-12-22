@@ -222,6 +222,15 @@ def test_a_failure_before_the_migration_changes_nothing(dirs, failing):
     assert not server.ran("no-deps migrate") and not server.ran("no-deps api")
 
 
+def test_a_refused_image_recreates_nothing(dirs):
+    """release-check runs before `up` or `stop`: the running API keeps serving."""
+    installed(dirs)
+    server = Server(failing="release-check")
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert server.ran("run --rm --no-deps release-check")
+    assert not server.ran(" up ") and not server.ran(" stop ")
+
+
 def test_a_failed_migration_keeps_the_old_release(dirs):
     installed(dirs)
     before = release(dirs[1])
