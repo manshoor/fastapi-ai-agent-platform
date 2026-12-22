@@ -8,6 +8,7 @@ Exit 0: nothing open. Exit 1: a finding. Exit 2: the audit could not run, such a
 an OSV outage. CI fails on 1 and 2 alike, so an outage blocks publishing until a re-run.
 """
 
+import http.client
 import json
 import re
 import sys
@@ -17,7 +18,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 OSV_URL = "https://api.osv.dev/v1/querybatch"
@@ -25,6 +26,8 @@ IGNORE_FILE = Path(__file__).resolve().parents[1] / ".github" / "audit-ignore.to
 ATTEMPTS = 4
 TIMEOUT_SECONDS = 30
 BACKOFF_SECONDS = 5
+# Longer would let an entry hide a finding for good.
+MAX_REVIEW_AHEAD = timedelta(days=90)
 TOO_MANY_REQUESTS = 429
 SERVER_ERRORS = 500
 EXIT_CLEAN, EXIT_FOUND, EXIT_UNKNOWN = 0, 1, 2
@@ -84,10 +87,30 @@ def load_ignores(document: dict) -> list[Ignore]:
     return ignores
 
 
+def check_review_dates(ignores: list[Ignore], today: date) -> None:
+    for entry in ignores:
+        if entry.review_by - today > MAX_REVIEW_AHEAD:
+            limit = MAX_REVIEW_AHEAD.days
+            raise AuditError(f"review_by is more than {limit} days ahead: {entry.id}")
+
+
 def open_findings(found: list[Finding], ignores: list[Ignore], today: date) -> list[Finding]:
     # An entry past its review date hides nothing.
     hidden = {(entry.package, entry.id) for entry in ignores if today <= entry.review_by}
     return [finding for finding in found if (finding[0], finding[2]) not in hidden]
+
+
+def check_answer(answer: object, count: int) -> None:
+    """Raise ValueError unless the answer holds a well-formed result for each query."""
+    results = answer.get("results") if isinstance(answer, dict) else None
+    if not isinstance(results, list) or len(results) != count:
+        raise ValueError("OSV answered for a different number of packages")
+    for result in results:
+        vulns = result.get("vulns", []) if isinstance(result, dict) else None
+        if not isinstance(vulns, list) or not all(
+            isinstance(found, dict) and isinstance(found.get("id"), str) for found in vulns
+        ):
+            raise ValueError("OSV answered with a malformed result")
 
 
 def post_query(
@@ -101,13 +124,15 @@ def post_query(
     for attempt in range(1, ATTEMPTS + 1):
         try:
             with open_url(request, timeout=TIMEOUT_SECONDS) as response:
-                return json.load(response)
+                answer = json.load(response)
+            check_answer(answer, len(body["queries"]))
+            return answer
         except urllib.error.HTTPError as error:
             # A request the service refuses will be refused again.
             if error.code != TOO_MANY_REQUESTS and error.code < SERVER_ERRORS:
                 raise AuditError(f"OSV refused the query: HTTP {error.code}") from None
             failure = f"HTTP {error.code}"
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             failure = type(error).__name__
         if attempt < ATTEMPTS:
             sleep(BACKOFF_SECONDS * attempt)
@@ -124,9 +149,11 @@ def find_vulnerabilities(packages: list[Package], post: Post) -> list[Finding]:
             queries.append(query | ({"page_token": token} if token else {}))
 
         answer = post({"queries": queries})
-        results = answer.get("results") if isinstance(answer, dict) else None
-        if not isinstance(results, list) or len(results) != len(queries):
-            raise AuditError("OSV answered for a different number of packages")
+        try:
+            check_answer(answer, len(queries))
+        except ValueError as error:
+            raise AuditError(str(error)) from None
+        results = answer["results"]
 
         # Ask again only for packages with another page.
         unfinished = []
@@ -142,6 +169,7 @@ def run(requirements: Path, ignore_file: Path, today: date, post: Post = post_qu
     try:
         packages = parse_requirements(requirements.read_text())
         ignores = load_ignores(tomllib.loads(ignore_file.read_text()))
+        check_review_dates(ignores, today)
         found = find_vulnerabilities(packages, post)
     except (AuditError, OSError, tomllib.TOMLDecodeError) as error:
         print(f"audit did not run: {error}", file=sys.stderr)
