@@ -8,6 +8,8 @@ x-app-environment: &app-environment
   REDIS_URL: redis://redis:6379/0
   JWT_SECRET: ${JWT_SECRET:?Run scripts/init_env.py to create JWT_SECRET}
   AUTH_TOKEN_TTL_SECONDS: ${AUTH_TOKEN_TTL_SECONDS:-900}
+  AUTH_REGISTRATION_MODE: ${AUTH_REGISTRATION_MODE:-open}
+  ITEM_OWNER_LIMIT: ${ITEM_OWNER_LIMIT:-10000}
 
 x-runtime-build: &runtime-build
   context: .

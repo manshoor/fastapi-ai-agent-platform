@@ -2,13 +2,14 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.config import AISettings
 from app.ai.contracts import JobResponse, RewriteRequest
 from app.ai.jobs import poll_job, submit_job
 from app.db import get_session
-from app.security import get_current_user_id
+from app.security import get_current_user_id, require_user
 
 router = APIRouter(prefix="/api/v1", tags=["ai"])
 Owner = Annotated[UUID, Depends(get_current_user_id)]
@@ -45,16 +46,23 @@ async def rewrite_item(
     telemetry = request.app.state.telemetry
     telemetry.increment("ai.requests", operation="submit")
     with telemetry.span("ai.submit"):
-        result, status_code = await submit_job(
-            session=session,
-            settings=settings,
-            owner_id=owner_id,
-            item_id=item_id,
-            payload=payload,
-            idempotency_key=idempotency_key,
-            trace_context=telemetry.capture_context(),
-            telemetry=telemetry,
-        )
+        try:
+            result, status_code = await submit_job(
+                session=session,
+                settings=settings,
+                owner_id=owner_id,
+                item_id=item_id,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                trace_context=telemetry.capture_context(),
+                telemetry=telemetry,
+            )
+        except (HTTPException, IntegrityError):
+            # An account deleted before or during the submit shows up as a missing item
+            # or as a foreign key error on any row the submit writes: both are 401.
+            await session.rollback()
+            await require_user(session, owner_id)
+            raise
     response.status_code = status_code
     response.headers["Location"] = result.status_url
     response.headers["Cache-Control"] = "no-store"

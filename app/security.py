@@ -14,8 +14,11 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
+from app.models import User
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
@@ -128,3 +131,32 @@ async def get_current_user_id(
         return user_id
     except (jwt.InvalidTokenError, ValueError, TypeError, AttributeError, OverflowError) as error:
         raise _invalid_authentication() from error
+
+
+# Account row lock. Take it before any account row (refresh tokens, email codes) and before
+# counting what an account owns:
+#
+#     users row (FOR NO KEY UPDATE)  ->  that user's rows
+#
+# It serializes one user's credential changes and item creates. It does not block the key
+# lock a foreign-key insert takes, so other tables' inserts never wait on it.
+async def lock_user(session: AsyncSession, user_id: UUID) -> str | None:
+    """Lock the user row and return its password hash; None when the user is gone."""
+    return await session.scalar(
+        select(User.password_hash).where(User.id == user_id).with_for_update(key_share=True)
+    )
+
+
+# A token outlives its account by up to its lifetime: writes must answer 401 for it.
+async def hold_user(session: AsyncSession, user_id: UUID) -> str:
+    """Lock the user row, or 401 when the token's account no longer exists."""
+    password_hash = await lock_user(session, user_id)
+    if password_hash is None:
+        raise _invalid_authentication()
+    return password_hash
+
+
+async def require_user(session: AsyncSession, user_id: UUID) -> None:
+    """401 when the token's account no longer exists. Takes no lock."""
+    if await session.scalar(select(User.id).where(User.id == user_id)) is None:
+        raise _invalid_authentication()
