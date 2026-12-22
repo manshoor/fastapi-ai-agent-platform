@@ -440,18 +440,80 @@ async def test_mail_too_old_to_matter_is_dropped(app, account, outbox, kind, you
     assert await outbox_rows(app) == []
 
 
-async def test_a_refused_recipient_fails_at_once_and_frees_the_hourly_share(
-    app, client, account, monkeypatch
+async def test_a_refused_recipient_fails_at_once_and_counts_towards_the_hour(
+    app, client, account, monkeypatch, caplog
 ):
     owner = await account()
-    attempted = failing_with(monkeypatch, smtp.RecipientRefused("SMTPRecipientsRefused"))
+    refusal = smtp.RecipientRefused("SMTPRecipientsRefused", code=550)
+    attempted = failing_with(monkeypatch, refusal)
 
-    for _ in range(5):
-        await deliver(app)
+    with caplog.at_level(logging.INFO, logger="app.mail"):
+        for _ in range(5):
+            await deliver(app)
+            await forgot(client, owner["email"])
+
+    # One verify and two resets; refused mail is kept, settled and never retried.
+    assert len(attempted) == 3
+    rows = await outbox_rows(app)
+    assert len(rows) == 3 and all(row.sent_at is not None for row in rows)
+    messages = [r.getMessage() for r in caplog.records if r.name.startswith("app.mail")]
+    assert (
+        messages == ["Mail refused kind=verify code=550"] + ["Mail refused kind=reset code=550"] * 2
+    )
+
+
+async def test_a_reply_refused_elsewhere_is_retried_and_logged_with_its_step(
+    app, account, monkeypatch, caplog
+):
+    await account()
+    refusal = smtp.ReplyRefused("SMTPDataError", smtp.SmtpStep.DATA, 554)
+    failing_with(monkeypatch, refusal)
+
+    with caplog.at_level(logging.INFO, logger="app.mail"):
+        assert await once(app) is worker.Delivery.HANDLED
+
+    (row,) = await outbox_rows(app)
+    assert row.sent_at is None and round(float(row.wait)) == 30
+    assert "exception=SMTPDataError attempt=1 step=data code=554" in caplog.text
+
+
+async def test_a_retry_is_settled_unsent_when_a_newer_mail_exists(
+    app, client, account, outbox, monkeypatch
+):
+    owner = await account()
+    await deliver(app)
+
+    # The first reset mail fails, and a second one is sent while it waits.
+    with monkeypatch.context() as broken:
+        failing_with(broken, ValueError("later"))
         await forgot(client, owner["email"])
+        assert await once(app) is worker.Delivery.HANDLED
+    code = await reset_code(app, client, outbox, owner["email"])
+    sent = len(outbox)
 
-    # One verify and five resets, none blocked by the failed ones.
-    assert len(attempted) == 5 and len(await outbox_rows(app)) == 1
+    await make_due(app)
+
+    assert await deliver(app) == 1 and len(outbox) == sent
+    assert all(row.sent_at is not None for row in await outbox_rows(app))
+    assert (await reset(client, code)).status_code == 204
+
+
+async def test_a_retry_is_sent_when_the_newer_mail_is_of_another_kind_or_account(
+    app, client, account, outbox, monkeypatch
+):
+    owner = await account()
+    with monkeypatch.context() as broken:
+        failing_with(broken, ValueError("later"))
+        assert await once(app) is worker.Delivery.HANDLED
+    await forgot(client, owner["email"])
+    other = await account()
+    await deliver(app)
+
+    await make_due(app)
+    await deliver(app)
+
+    assert [m["To"] for m in outbox] == [owner["email"], other["email"], owner["email"]]
+    assert outbox[-1]["Subject"] == "Verify your email"
 
 
 async def test_one_broken_mail_does_not_block_the_others(app, account, monkeypatch):
@@ -709,19 +771,31 @@ def test_smtp_sends_nothing_without_starttls_or_a_trusted_certificate(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("replies", "expected"),
+    ("replies", "expected", "step", "code"),
     [
-        ({"RCPT": "550 no such user"}, smtp.RecipientRefused),
-        ({"DATA": "554 rejected"}, smtp.RecipientRefused),
-        ({"RCPT": "451 later"}, smtplib.SMTPRecipientsRefused),
-        ({"DATA": "451 later"}, smtplib.SMTPDataError),
-        ({"AUTH": "535 bad password"}, smtp.ServerUnavailable),
-        ({"MAIL": "550 sender refused"}, smtp.ServerUnavailable),
-        ({"QUIT": "500 odd"}, None),
+        ({"RCPT": "550 no such user"}, "RecipientRefused", "rcpt", 550),
+        ({"DATA": "554 rejected"}, "ReplyRefused", "data", 554),
+        ({"RCPT": "451 later"}, "SMTPRecipientsRefused", None, None),
+        ({"DATA": "451 later"}, "SMTPDataError", None, None),
+        ({"AUTH": "535 bad password"}, "ServerUnavailable", "auth", 535),
+        ({"MAIL": "550 sender refused"}, "ServerUnavailable", "mail", 550),
+        ({"QUIT": "500 odd"}, None, None, None),
     ],
 )
-def test_the_driver_tells_refusals_from_outages(tmp_path, monkeypatch, replies, expected):
+def test_the_driver_tells_refusals_from_outages(
+    tmp_path, monkeypatch, replies, expected, step, code
+):
     cert, key = write_certificate(tmp_path)
     monkeypatch.setenv("SSL_CERT_FILE", cert)
+    error_type = expected and (getattr(smtp, expected, None) or getattr(smtplib, expected))
+    commands: list[str] = []
 
-    exercise(server_context(cert, key), expected, replies)
+    with fake_smtp(server_context(cert, key), commands, replies) as port:
+        if error_type is None:
+            send_to(port)
+            return
+        with pytest.raises(error_type) as raised:
+            send_to(port)
+
+    if step is not None:
+        assert (raised.value.step, raised.value.code) == (step, code)

@@ -1,14 +1,17 @@
 """Run with ``python -m app.mail.worker``.
 
-    claim     one due row, SKIP LOCKED -> too old: delete -> lease, attempts + 1, commit
+    claim     one due row, SKIP LOCKED -> too old: delete
+                                       -> retry with a newer row of its kind: settle
+                                       -> lease, attempts + 1, commit
     prepare   lock user -> new code, older ones of that kind voided, commit
     send      SMTP over TLS in a thread, no transaction open
-    settle    fenced by the lease: sent, back off, or delete
+    settle    fenced by the lease: sent or back off
 
 A failure is retried with a delay up to MAX_RETRY until the mail is too old (MAX_AGE);
-a retry carries a new code. A permanent refusal of the recipient fails at once. A mail
-that failed for good is deleted, so it does not count towards the hourly limit. When the
-server itself is unreachable or refuses the sign-in, the whole mailer pauses.
+a retry carries a new code. Only a 5xx on the recipient fails at once: that row is kept
+as settled (`sent_at`), so it still counts towards the hourly limit. Only rows that are
+too old are deleted. When the server is unreachable or refuses the sign-in or sender,
+the whole mailer pauses.
 """
 
 import asyncio
@@ -80,8 +83,18 @@ class Mail:
     code: str = field(repr=False)
 
 
+async def _is_superseded(session: AsyncSession, row: EmailOutbox) -> bool:
+    """Whether the account asked again for this kind of mail after this row."""
+    newer = select(EmailOutbox.id).where(
+        EmailOutbox.user_id == row.user_id,
+        EmailOutbox.kind == row.kind,
+        EmailOutbox.created_at > row.created_at,
+    )
+    return await session.scalar(select(newer.exists()))
+
+
 async def _claim(session_factory: SessionFactory) -> Claim | Delivery:
-    """Lease one due row. HANDLED means the row was too old and is gone."""
+    """Lease one due row. HANDLED means the row needed no send."""
     async with session_factory() as session:
         row = await session.scalar(
             select(EmailOutbox)
@@ -103,6 +116,14 @@ async def _claim(session_factory: SessionFactory) -> Claim | Delivery:
         if row.created_at <= now - MAX_AGE[EmailKind(row.kind)]:
             logger.warning("Mail dropped: too old kind=%s attempts=%d", row.kind, row.attempts)
             await session.delete(row)
+            await session.commit()
+            return Delivery.HANDLED
+
+        # A retry would void the code in the newer mail: settle it unsent.
+        if row.attempts and await _is_superseded(session, row):
+            logger.info("Mail superseded kind=%s attempts=%d", row.kind, row.attempts)
+            row.sent_at = now
+            row.lease_token = row.lease_expires_at = None
             await session.commit()
             return Delivery.HANDLED
         row.lease_token = uuid4()
@@ -132,12 +153,6 @@ async def _prepare(session_factory: SessionFactory, claim: Claim) -> Mail | None
 
 def _mine(claim: Claim):
     return (EmailOutbox.id == claim.row_id, EmailOutbox.lease_token == claim.lease)
-
-
-async def _discard(session_factory: SessionFactory, claim: Claim) -> None:
-    async with session_factory() as session:
-        await session.execute(delete(EmailOutbox).where(*_mine(claim)))
-        await session.commit()
 
 
 async def _back_off(session_factory: SessionFactory, claim: Claim) -> None:
@@ -184,8 +199,11 @@ async def _send(session_factory: SessionFactory, settings: MailSettings, claim: 
 
 def _log_failure(error: Exception, claim: Claim) -> None:
     # Messages quote addresses: log the class name only.
-    reason = str(error) if isinstance(error, smtp.MailError) else type(error).__name__
-    logger.warning("Mail send failed exception=%s attempt=%d", reason, claim.attempt)
+    reason, detail = type(error).__name__, ""
+    if isinstance(error, smtp.MailError):
+        reason = str(error)
+        detail = f" step={error.step} code={error.code}"
+    logger.warning("Mail send failed exception=%s attempt=%d%s", reason, claim.attempt, detail)
 
 
 async def deliver_once(session_factory: SessionFactory, settings: MailSettings) -> Delivery:
@@ -197,8 +215,9 @@ async def deliver_once(session_factory: SessionFactory, settings: MailSettings) 
     try:
         await _send(session_factory, settings, claim)
     except smtp.RecipientRefused as error:
-        _log_failure(error, claim)
-        await _discard(session_factory, claim)
+        # Kept and settled: it counts towards the hourly limit. No address, no server text.
+        logger.warning("Mail refused kind=%s code=%s", claim.kind, error.code)
+        await _settle(session_factory, claim, sent_at=func.clock_timestamp())
         return Delivery.HANDLED
     except smtp.ServerUnavailable as error:
         _log_failure(error, claim)
