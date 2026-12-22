@@ -144,6 +144,15 @@ def test_restic_must_be_set_up(dirs, capsys):
     assert "RESTIC_REPOSITORY" in capsys.readouterr().err
 
 
+def test_snapshots_are_listed_on_a_server_with_nothing_deployed(dirs):
+    """A restore onto a new server starts by choosing one."""
+    (dirs[1] / "release.env").unlink()
+    server = Server()
+    assert act(dirs, server, "list") == 0
+    assert server.ran("--env-file /dev/null") and server.ran("restic snapshots")
+    assert act(dirs, Server(), "run") != 0
+
+
 def test_prune_keeps_14_days_and_8_weeks(dirs):
     server = Server()
     assert act(dirs, server, "prune") == 0

@@ -3,6 +3,7 @@
     sudo python3 scripts/prod_backup.py init     # once: create the restic repository
     sudo python3 scripts/prod_backup.py run      # a timer runs this nightly
     sudo python3 scripts/prod_backup.py prune    # a timer runs this weekly
+    sudo python3 scripts/prod_backup.py list     # the snapshots, for prod_restore.py
 
 run      db --pg_dump--> <state>/backups/nightly/<time>/{app.dump, manifest.json}
              --restic--> repository --listed there?--> local copy removed, backup.ok stamped
@@ -19,6 +20,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -86,21 +88,27 @@ def _no_deploy(state: Path) -> Iterator[None]:
             deploy["_HELD"].remove(descriptor)
 
 
-def open_stack(config: Path, run, project: str):
-    """A deployer that reads the files of the running release."""
+def open_stack(config: Path, run, project: str, *, fresh: Path | None = None):
+    """A deployer that reads the files of the running release.
+
+    With `fresh`, a server with nothing deployed is accepted and reads that release file.
+    """
     stack = deploy["_Deployer"](config, run, deploy["_fetch"], project)
     release = deploy["_read_release"](stack.current)
     if not release:
-        raise DeployError("nothing is deployed")
+        if fresh is None:
+            raise DeployError("nothing is deployed")
+        stack.current = fresh
+        return stack
     saved = stack.state / "releases" / release.app.commit / "compose.prod.yaml"
     if saved.exists():
         stack.stack = saved
     return stack
 
 
-def restic(stack, *arguments: str) -> str:
+def restic(stack, *arguments: str, release: Path | None = None) -> str:
     command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic", *arguments]
-    return stack._ok(stack._command(stack.current, *command))
+    return stack._ok(stack._command(release or stack.current, *command))
 
 
 def check_restic_env(config: Path) -> None:
@@ -122,6 +130,49 @@ def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
     if not head:
         raise DeployError("the dump holds no schema revision")
     return rows, head
+
+
+# The dump becomes a file first: a cut one must never reach psql, which would commit what
+# it got. Both files then run in one transaction, so the database is empty or neutralised.
+LOAD = r"""set -euo pipefail
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+pg_restore -f "$work/dump.sql"
+printf "SELECT set_config('restore.expected', '%s', true);\n" "$2" >"$work/clean.sql"
+printf '%s\n' "$1" >>"$work/clean.sql"
+psql -X -q -v ON_ERROR_STOP=1 --single-transaction -U app -d app \
+    -f "$work/dump.sql" -f "$work/clean.sql" >/dev/null
+"""
+
+
+def load_dump(stack, release: Path, folder: Path, manifest: dict, clean_up: str) -> None:
+    """Into an empty database: the dump, the manifest's row counts and the clean-up."""
+    rows = json.dumps(manifest["rows"])
+    command = ["exec", "-T", "db", "bash", "-c", LOAD, "bash", clean_up, rows]
+    stack._ok(stack._command(release, *command), stdin=folder / DUMP)
+
+
+def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
+    """The dump holds what its manifest says."""
+    rows, head = count_rows(stack, release, folder / DUMP)
+    if rows != manifest["rows"] or head != manifest["head"]:
+        raise DeployError("the dump does not match its manifest")
+
+
+def fetch_snapshot(stack, release: Path, snapshot: str) -> Path:
+    """The folder of one backup, restored from the repository into <state>/restore."""
+    target = stack.state / "restore"
+    target.mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
+    for left in target.iterdir():
+        shutil.rmtree(left) if left.is_dir() else left.unlink()
+    check_restic_env(stack.config)
+    select = ["--tag", TAG, "--host", HOST, "--target", "/restore"]
+    restic(stack, "restore", snapshot, *select, release=release)
+    found = list(target.rglob(MANIFEST))
+    if len(found) != 1:
+        raise DeployError("the snapshot does not hold exactly one manifest")
+    return found[0].parent
 
 
 def _sha256(path: Path) -> str:
@@ -222,11 +273,16 @@ def _prune(stack) -> None:
 def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--config-dir", type=Path, default=deploy["CONFIG_DIR"])
-    parser.add_argument("action", choices=("init", "run", "prune"))
+    parser.add_argument("action", choices=("init", "run", "prune", "list"))
     args = parser.parse_args(argv)
     try:
-        stack = open_stack(args.config_dir, run, project)
-        if args.action == "init":
+        # A restore onto a new server begins with `list`.
+        fresh = Path(os.devnull) if args.action in ("init", "list") else None
+        stack = open_stack(args.config_dir, run, project, fresh=fresh)
+        if args.action == "list":
+            check_restic_env(stack.config)
+            print(restic(stack, "snapshots", "--tag", TAG, "--host", HOST), end="")
+        elif args.action == "init":
             check_restic_env(stack.config)
             restic(stack, "init")
         else:

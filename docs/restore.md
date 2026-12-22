@@ -1,0 +1,48 @@
+# Restore from a backup
+
+A restore goes into an empty database only. You lose what changed after the backup, up to
+24 hours.
+
+## What a restore changes
+
+- Every login and mailed code stops working.
+- Unfinished rewrites fail. One whose call to OpenAI had started is marked
+  `needs_reconciliation`. None runs again.
+- Unsent mail is dropped. Unused invites are revoked: create new ones.
+
+## What it cannot repair
+
+- A password changed after the backup is the old one again.
+- An account deleted after the backup is back. Delete it again.
+- Items and rewrites made or changed after the backup are gone.
+- The daily rewrite counts are those of the backup.
+
+## Steps, on a new server
+
+1. Set the server up as for a first deploy: Docker, `gh`, a clone of the repository.
+2. `sudo python3 scripts/init_prod_env.py --domain <domain>`
+3. Fill in `openai.env`, `mail.env` and `restic.env` in `/etc/fastapi`. `restic.env` needs
+   the same repository and password as before.
+4. Point DNS at the server, then
+   `sudo python3 scripts/prod_certs.py issue --agree-tos --email <you>`.
+5. `sudo python3 scripts/prod_backup.py list` shows the snapshots.
+6. `git checkout --detach <commit>`: the release that ran before, or a newer one.
+7. `sudo python3 scripts/prod_restore.py <commit> <snapshot>`. It opens the site at the end.
+8. `sudo python3 scripts/prod_status.py --print`
+9. Tell every user to reset their password. A password they changed after the backup is the
+   old one again, and whoever knew the old one can sign in until they do.
+10. Delete the accounts that were deleted after the backup, and send new invites.
+
+## On the same server
+
+The database must be empty, so its volume has to go first. This deletes the current data:
+make a backup of it, or be sure you do not need it.
+
+1. `sudo python3 scripts/prod_backup.py run`, if the database still answers.
+2. Stop the stack: `sudo docker compose -p fastapi-prod down`. Never add `-v`.
+3. `sudo docker volume rm fastapi-prod_postgres_data`
+4. Continue from step 5 above.
+
+## If a restore stops
+
+Run the same command again. If the backup was already loaded, it is not loaded twice.
