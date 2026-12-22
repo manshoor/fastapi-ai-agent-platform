@@ -17,7 +17,7 @@ STACK = ROOT / "compose.prod.yaml"
 EDGE = ROOT / "docker" / "edge" / "nginx.prod.conf"
 
 LONG_RUNNING = {"edge", "api", "db", "redis", "kafka", "dispatcher", "worker", "mailer"}
-ONE_SHOT = {"migrate", "topic-init", "certbot", "release-check"}
+ONE_SHOT = {"migrate", "topic-init", "certbot", "release-check", "restic"}
 # Settings an image must know, or it would silently run without that protection.
 GUARDS = {
     "auth_registration_mode",
@@ -27,7 +27,7 @@ GUARDS = {
     "ai_global_daily_limit",
 }
 # Only these may reach the internet; everything else sits on internal networks.
-ONLINE = {"edge", "worker", "mailer", "certbot"}
+ONLINE = {"edge", "worker", "mailer", "certbot", "restic"}
 SERVER_MIB = 6 * 1024
 PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
 RELEASE = re.compile(r"\$\{(APP|MIGRATE|POSTGRES)_IMAGE:-release\.invalid/[a-z]+:unset\}")
@@ -136,7 +136,8 @@ def test_no_empty_or_unneeded_settings():
 
 def test_openai_key_reaches_only_the_worker():
     files = {name: body["env_file"] for name, body in services().items() if "env_file" in body}
-    assert set(files) == {"worker", "mailer"}
+    # restic.env is checked with the restic service, in test_prod_backup.py.
+    assert set(files) == {"worker", "mailer", "restic"}
     for name, filename in (("worker", "openai.env"), ("mailer", "mail.env")):
         (entry,) = files[name]
         # raw: a typed value with `$` or `#` is taken as it is.

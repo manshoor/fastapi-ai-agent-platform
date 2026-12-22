@@ -127,18 +127,31 @@ def _docker_environment() -> dict[str, str]:
     return {name: os.environ[name] for name in DOCKER_ENVIRONMENT if name in os.environ}
 
 
-def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
+def _run(
+    command: list[str],
+    output: Path | None = None,
+    stdin: Path | None = None,
+    quiet: bool = False,
+) -> tuple[int, str]:
     """stderr goes to the terminal; stdout is returned, or written to a private file."""
     # git and gh keep the caller's environment: a fetch may need its SSH agent.
     # Own session, so that Ctrl-C or a hang-up cannot kill a step half-way. Not git and gh:
     # they may ask for a passphrase, and nothing has changed yet when they run.
     options = {"cwd": ROOT, "stdin": subprocess.DEVNULL}
+    if quiet:
+        options["stderr"] = subprocess.DEVNULL
     if command[0] in ("docker", sys.executable):
         options["start_new_session"] = True
     if command[0] == "docker":
         # A command that outlives a killed script keeps the lock until it ends.
         options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
     try:
+        if stdin is not None:
+            with open(stdin, "rb") as source:
+                done = subprocess.run(
+                    command, stdout=subprocess.PIPE, **options | {"stdin": source}
+                )
+            return done.returncode, done.stdout.decode()
         if output is None:
             done = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
             return done.returncode, done.stdout
@@ -248,9 +261,10 @@ class _Deployer:
 
     # Commands
 
-    def _ok(self, command: list[str], output: Path | None = None) -> str:
+    def _ok(self, command: list[str], output: Path | None = None, stdin: Path | None = None) -> str:
         self.stop.check()
-        code, text = self.run(command, output)
+        extra = () if stdin is None else (stdin,)
+        code, text = self.run(command, output, *extra)
         if code:
             # Compose commands carry long paths: name the last few words.
             raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")

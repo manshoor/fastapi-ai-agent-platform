@@ -1,0 +1,244 @@
+"""Back the database up off the server.
+
+    sudo python3 scripts/prod_backup.py init     # once: create the restic repository
+    sudo python3 scripts/prod_backup.py run      # a timer runs this nightly
+    sudo python3 scripts/prod_backup.py prune    # a timer runs this weekly
+
+run      db --pg_dump--> <state>/backups/nightly/<time>/{app.dump, manifest.json}
+             --restic--> repository --listed there?--> local copy removed, backup.ok stamped
+
+         An upload that fails keeps the folder; the next run sends it too.
+prune    keeps 14 daily and 8 weekly snapshots, then checks the repository.
+
+The repository and its password come from restic.env, which only the restic container reads.
+
+Standard library only: it runs on the server's own Python.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import shutil
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from runpy import run_path
+
+deploy = run_path(str(Path(__file__).with_name("prod_deploy.py")))
+DeployError = deploy["DeployError"]
+
+MANIFEST_FORMAT = 1
+MANIFEST = "manifest.json"
+DUMP = "app.dump"
+# The restic snapshots of this stack carry this host name and tag.
+HOST = "fastapi-prod"
+TAG = "nightly"
+KEEP_DAILY, KEEP_WEEKLY = 14, 8
+# Left free on top of a dump the size of the database.
+SPARE_BYTES = 2 * 1024**3
+# A deploy holds its lock for minutes; wait rather than skip a night.
+LOCK_WAIT_SECONDS = 1800
+LOCK_POLL_SECONDS = 5
+
+# Rows per table and the schema revision, read from the dump itself: they cannot differ
+# from what it holds. One line per row in COPY's text format.
+COUNT_ROWS = r"""set -o pipefail
+pg_restore --data-only -f - | awk '
+/^COPY public\./ { t = $2; sub(/^public\./, "", t); n = 0; inside = 1; next }
+inside && $0 == "\\." { print t, n; inside = 0; next }
+inside { n++; if (t == "alembic_version") print "head", $0 }
+'"""
+
+
+def _run(command: list[str], output: Path | None = None, stdin: Path | None = None):
+    # restic may print the repository address: never into a timer's journal.
+    quiet = "restic" in command and not sys.stderr.isatty()
+    return deploy["_run"](command, output, stdin, quiet=quiet)
+
+
+@contextmanager
+def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[int]:
+    with open(path, "w") as lock:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise DeployError(f"{path.name} is still held: try again later") from None
+                time.sleep(LOCK_POLL_SECONDS)
+        yield lock.fileno()
+
+
+@contextmanager
+def _no_deploy(state: Path) -> Iterator[None]:
+    """The lock of scripts/prod_deploy.py, waited for: no dump during a migration."""
+    with _waiting_lock(state / "deploy.lock") as descriptor:
+        deploy["_HELD"].append(descriptor)
+        try:
+            yield
+        finally:
+            deploy["_HELD"].remove(descriptor)
+
+
+def open_stack(config: Path, run, project: str):
+    """A deployer that reads the files of the running release."""
+    stack = deploy["_Deployer"](config, run, deploy["_fetch"], project)
+    release = deploy["_read_release"](stack.current)
+    if not release:
+        raise DeployError("nothing is deployed")
+    saved = stack.state / "releases" / release.app.commit / "compose.prod.yaml"
+    if saved.exists():
+        stack.stack = saved
+    return stack
+
+
+def restic(stack, *arguments: str) -> str:
+    command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic", *arguments]
+    return stack._ok(stack._command(stack.current, *command))
+
+
+def check_restic_env(config: Path) -> None:
+    path = config / "restic.env"
+    values = deploy["_read_env"](path) if path.exists() else {}
+    if not (values.get("RESTIC_REPOSITORY") and values.get("RESTIC_PASSWORD")):
+        raise DeployError(f"set RESTIC_REPOSITORY and RESTIC_PASSWORD in {path}")
+
+
+def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
+    command = stack._command(release, "exec", "-T", "db", "bash", "-c", COUNT_ROWS)
+    rows, head = {}, ""
+    for line in stack._ok(command, stdin=dump).splitlines():
+        name, _, value = line.partition(" ")
+        if name == "head":
+            head = value
+        else:
+            rows[name] = int(value)
+    if not head:
+        raise DeployError("the dump holds no schema revision")
+    return rows, head
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def read_manifest(folder: Path) -> dict:
+    """The manifest of a fetched or pending backup, checked against its dump."""
+    try:
+        manifest = json.loads((folder / MANIFEST).read_text())
+        size, digest = manifest["size"], manifest["sha256"]
+        known = manifest["format"] == MANIFEST_FORMAT and manifest["head"] and manifest["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise DeployError("the backup has no readable manifest") from None
+    if not known:
+        raise DeployError("the manifest has an unknown format")
+    dump = folder / DUMP
+    if not dump.is_file() or dump.stat().st_size != size or _sha256(dump) != digest:
+        raise DeployError("the dump does not match its manifest")
+    return manifest
+
+
+def _dump(stack) -> None:
+    if not stack._database_runs(stack.current):
+        raise DeployError("the database is not running")
+    query = ["psql", "-U", "app", "-d", "app", "-At", "-c", "SELECT pg_database_size('app')"]
+    size = int(stack._compose(stack.current, "exec", "-T", "db", *query).strip())
+    if shutil.disk_usage(stack.state).free < size + SPARE_BYTES:
+        raise DeployError("not enough free disk for a dump")
+
+    nightly = stack.state / "backups" / "nightly"
+    nightly.mkdir(mode=deploy["PRIVATE_DIR"], parents=True, exist_ok=True)
+    folder = nightly / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+    folder.mkdir(mode=deploy["PRIVATE_DIR"])
+    try:
+        partial = folder / (DUMP + ".partial")
+        # Private before the first byte: it holds every account.
+        partial.touch(mode=deploy["PRIVATE_FILE"])
+        command = ["exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app"]
+        stack._ok(stack._command(stack.current, *command), partial)
+        if not partial.stat().st_size:
+            raise DeployError("the backup is empty")
+        dump = partial.replace(folder / DUMP)
+
+        rows, head = count_rows(stack, stack.current, dump)
+        manifest = {
+            "format": MANIFEST_FORMAT,
+            "created": datetime.now(UTC).isoformat(),
+            "commit": deploy["_read_release"](stack.current).app.commit,
+            "head": head,
+            "size": dump.stat().st_size,
+            "sha256": _sha256(dump),
+            "rows": rows,
+        }
+        # Written last and renamed: a folder with a manifest is complete.
+        scratch = folder / (MANIFEST + ".partial")
+        scratch.write_text(json.dumps(manifest) + "\n")
+        scratch.replace(folder / MANIFEST)
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+
+
+def _upload(stack) -> None:
+    check_restic_env(stack.config)
+    for folder in sorted((stack.state / "backups" / "nightly").iterdir()):
+        inside = f"/backups/nightly/{folder.name}"
+        restic(stack, "backup", "--tag", TAG, "--host", HOST, inside)
+        # Removed only once the repository itself lists it.
+        listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--path", inside)
+        if not json.loads(listed.strip().splitlines()[-1]):
+            raise DeployError("the repository does not list the upload: the dump is kept")
+        created = json.loads((folder / MANIFEST).read_text())["created"]
+        shutil.rmtree(folder)
+        (stack.state / "backup.ok").write_text(created + "\n")
+
+
+def _backup(stack) -> None:
+    with _no_deploy(stack.state):
+        # Left by a killed run.
+        for folder in (stack.state / "backups" / "nightly").glob("*"):
+            if not (folder / MANIFEST).exists():
+                shutil.rmtree(folder)
+        _dump(stack)
+    # Without the deploy lock: a slow upload must not hold up a release.
+    _upload(stack)
+
+
+def _prune(stack) -> None:
+    check_restic_env(stack.config)
+    keep = ["--keep-daily", str(KEEP_DAILY), "--keep-weekly", str(KEEP_WEEKLY)]
+    # Grouped by host only: every night has its own path, so grouping by path keeps all.
+    restic(stack, "forget", "--tag", TAG, "--host", HOST, "--group-by", "host", *keep, "--prune")
+    restic(stack, "check")
+
+
+def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    parser.add_argument("--config-dir", type=Path, default=deploy["CONFIG_DIR"])
+    parser.add_argument("action", choices=("init", "run", "prune"))
+    args = parser.parse_args(argv)
+    try:
+        stack = open_stack(args.config_dir, run, project)
+        if args.action == "init":
+            check_restic_env(stack.config)
+            restic(stack, "init")
+        else:
+            # One run at a time: they share the pending folders and the repository.
+            with _waiting_lock(stack.state / "backup.lock"):
+                _backup(stack) if args.action == "run" else _prune(stack)
+    except (DeployError, OSError, ValueError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    print(f"DONE: backup {args.action}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
