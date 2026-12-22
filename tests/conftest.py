@@ -1,16 +1,25 @@
 """Integration fixtures clean only explicitly dedicated test destinations."""
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from uuid import uuid4
 
 import httpx
 import pytest
 from asgi_lifespan import LifespanManager
 from fastapi import FastAPI
+from redis.asyncio import Redis
 from redis.asyncio.connection import parse_url
-from sqlalchemy import text
+from redis.exceptions import RedisError
+from sqlalchemy import URL, text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.config import Settings
+
+# Cleanup runs before every test on its own connections: the app's 100 ms Redis and 1 s
+# database connect timeouts fail on a busy runner, where a name lookup alone can be slower.
+CLEANUP_CONNECT_SECONDS = 10
 
 
 @pytest.fixture
@@ -31,19 +40,54 @@ async def app(settings: Settings) -> AsyncIterator[FastAPI]:
 
     application = create_app(settings)
     async with LifespanManager(application):
-        async with application.state.engine.begin() as connection:
+        await _empty_database(url)
+        await _empty_redis(settings.redis_url)
+        await _warm_up(application)
+        yield application
+
+
+# Callers must have checked that both destinations are test-only.
+async def _empty_database(url: URL) -> None:
+    engine = create_async_engine(
+        url, poolclass=NullPool, connect_args={"timeout": CLEANUP_CONNECT_SECONDS}
+    )
+    try:
+        async with engine.begin() as connection:
             await connection.execute(
                 text(
                     "TRUNCATE TABLE assistant_tool_calls, pending_actions, assistant_turns, "
                     "tickets, bookings, devices, memberships, apartments, buildings, "
                     "rag_connector_runs, rag_queries, rag_outbox, rag_chunks, rag_documents, "
-                    "ai_outbox, ai_jobs, items, users CASCADE"
+                    "ai_outbox, ai_jobs, items, invites, refresh_tokens, email_tokens, "
+                    "email_outbox, users CASCADE"
                 )
             )
             # Sink registrations outlive truncation: back to the migration's Kafka only.
             await connection.execute(text("DELETE FROM rag_event_sinks WHERE sink <> 'kafka'"))
-        await application.state.redis.flushdb()
-        yield application
+    finally:
+        await engine.dispose()
+
+
+async def _empty_redis(redis_url: str) -> None:
+    redis = Redis.from_url(
+        redis_url,
+        socket_connect_timeout=CLEANUP_CONNECT_SECONDS,
+        socket_timeout=CLEANUP_CONNECT_SECONDS,
+    )
+    try:
+        await redis.flushdb()
+    finally:
+        await redis.aclose()
+
+
+# Open one app connection to each store, as cleanup on the app's own clients used to, so a
+# test's first request does not pay for connecting. A slow connect here fails nothing.
+async def _warm_up(application: FastAPI) -> None:
+    with suppress(OSError, TimeoutError):
+        async with application.state.engine.connect():
+            pass
+    with suppress(RedisError):
+        await application.state.redis.ping()
 
 
 @pytest.fixture
