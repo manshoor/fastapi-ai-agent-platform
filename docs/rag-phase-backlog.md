@@ -1,7 +1,7 @@
 # RAG phase backlog
 
 Known faults in RAG and the assistant, most serious first. Line numbers are from commit
-`86049d5`.
+`86049d5`. Items about account deletion use `050f7c1` (PR 23, not on `main` yet).
 
 **Findings 1 and 2 must be fixed before `RAG_ENABLED` is turned on in production.**
 
@@ -55,18 +55,33 @@ Two related gaps. Word lists close them only partly.
 - Fix: none chosen. More words narrow the gaps but do not close them.
 - Status: read only.
 
-### 5. Deleting an account can deadlock with the authenticator check
+### 5. A large account may never be deleted
 
-Account deletion is not on `main` yet. This applies when it lands.
+Comes with account deletion (PR 23). Does not affect launch: these routes are off, so no
+account has RAG or assistant rows.
 
-- Where: `app/assistant/step_up.py:117-119` and `verify` / `activate`
-- Case: the code check locks the authenticator row, then writes a failure row that needs the
-  user row. Account deletion locks the user row, then removes the authenticator row. If both
-  run at once for one user, each waits for the other and the database cancels one.
-- Fix: the code check locks the user row (`FOR KEY SHARE`) before the authenticator row.
+- Where: `app/auth.py:287`; time limit at `app/config.py:30` and `app/db.py:25`
+- Case: items are deleted in batches, but one statement removes the user row and cascades to
+  every RAG and assistant row of that user. Query and turn rows are never purged. A large
+  account can pass the 2 second statement timeout, and every retry fails the same way.
+- Fix: delete the user's RAG and assistant rows in batches first, as items are.
+- Status: read only. Not timed.
+
+### 6. Deleting an account can deadlock with assistant writes
+
+Comes with account deletion (PR 23). Does not affect launch: these routes are off.
+
+- Where: `app/assistant/step_up.py:117-119` (`verify`, `activate`);
+  `app/assistant/tools.py:362,518` (ticket, unlock) and `forget`;
+  `app/assistant/actions.py:69` (confirm); delete at `app/auth.py:287`
+- Case: each of these locks one of the user's rows, then writes a row that needs the user
+  row. Account deletion locks the user row, then removes those rows. If both run at once for
+  one user, each waits for the other and the database cancels one.
+- Fix: each of these transactions locks the user row (`FOR KEY SHARE`) before any other row
+  of the user.
 - Status: read only.
 
-### 6. A few accounts can block all uploads
+### 7. A few accounts can block all uploads
 
 - Where: `app/rag/documents.py:93`
 - Case: 100 unfinished uploads in total stop uploads for everyone, and each account may hold
@@ -76,7 +91,21 @@ Account deletion is not on `main` yet. This applies when it lands.
 
 ## Later
 
-### 7. One unreadable note breaks the memory list
+### 8. A deleted account's token gets 500, not 401, on some writes
+
+Comes with account deletion (PR 23). Does not affect launch: these routes are off.
+
+- Where: `app/rag/documents.py:184` (upload), `app/rag/pipeline.py:227` (query),
+  `app/assistant/memory.py:216` (add memory), `app/assistant/residence.py:172` (demo
+  residence)
+- Case: an access token still works for a short time after its account is deleted. These
+  writes then fail on the missing user row and return 500. Other assistant writes answer
+  403 or 409, also not 401.
+- Fix: return 401 when the account is gone, as the AI submit route does
+  (`app/ai/router.py`).
+- Status: read only.
+
+### 9. One unreadable note breaks the memory list
 
 - Where: `app/assistant/memory.py:319-324`
 - Case: one note that cannot be decrypted makes `GET /api/v1/assistant/memories` return 500.
@@ -85,7 +114,7 @@ Account deletion is not on `main` yet. This applies when it lands.
 - Fix, if wanted: skip the note and log it, as recall does.
 - Status: reproduced.
 
-### 8. Vector search may miss a small owner's text in a large table
+### 10. Vector search may miss a small owner's text in a large table
 
 - Where: `app/rag/retrieval.py:498-500`
 - Case: the index scan has a row limit. If other owners' text is closer to the question, the
@@ -93,7 +122,7 @@ Account deletion is not on `main` yet. This applies when it lands.
 - Fix: check the query plan on seeded data first.
 - Status: read only. Not reproduced.
 
-### 9. Hidden routes show that they exist
+### 11. Hidden routes show that they exist
 
 - Where: `app/rag/router.py:220,227`, `app/assistant/router.py:178,185`
 - Case: with the flag off, these routes should answer 404. A request body that is not valid
@@ -103,7 +132,7 @@ Account deletion is not on `main` yet. This applies when it lands.
   body.
 - Status: reproduced.
 
-### 10. Prompt `assistant-v7` has no paid evaluation
+### 12. Prompt `assistant-v7` has no paid evaluation
 
 - Where: `README.md`, assistant evaluation notes
 - Case: the current assistant prompt has only run against the simulator, so its answer
