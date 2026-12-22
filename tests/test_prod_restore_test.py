@@ -1,0 +1,96 @@
+"""The weekly restore test, with Docker and restic faked."""
+
+from pathlib import Path
+from runpy import run_path
+
+import pytest
+import yaml
+from test_prod_backup import Server, dirs  # noqa: F401
+from test_prod_restore import make_backup
+
+ROOT = Path(__file__).resolve().parents[1]
+weekly = run_path(str(ROOT / "scripts" / "prod_restore_test.py"))
+GOOD = "0|2|3|0015_ai_usage"
+
+
+class Weekly(Server):
+    def __init__(self, state: Path, answer: str = GOOD, **options) -> None:
+        super().__init__(**options)
+        self.state, self.answer = state, answer
+
+    def __call__(self, command, output=None, stdin=None):
+        code, text = self.fake(command, stdin)
+        line = " ".join(command)
+        if code:
+            return code, text
+        if "restic restore" in line:
+            make_backup(self.state / "restore-test" / "backups" / "nightly" / "n1")
+        if "information_schema" not in line and "SELECT version_num" in line:
+            return 0, self.answer + "\n"
+        return 0, text
+
+    def fake(self, command, stdin):
+        self.commands.append(command)
+        line = " ".join(command)
+        if self.failing and self.failing in line:
+            return 1, ""
+        if stdin and "psql" not in line:
+            return 0, "users 2\nitems 3\nalembic_version 1\nhead 0015_ai_usage\n"
+        return 0, ""
+
+
+def act(dirs, server) -> int:  # noqa: F811
+    return weekly["main"](["--config-dir", str(dirs[0])], server)
+
+
+def test_a_good_backup_is_stamped_and_removed(dirs):  # noqa: F811
+    server = Weekly(dirs[1])
+    assert act(dirs, server) == 0
+    assert (dirs[1] / "restore-test.ok").exists()
+    assert not (dirs[1] / "restore-test").exists()
+    assert server.index("up --wait --detach db") < server.index("pg_restore")
+    assert "down --volumes" in server.lines()[-1]
+
+
+@pytest.mark.parametrize("answer", ["1|2|3|0015_ai_usage", "0|1|3|0015_ai_usage"])
+def test_a_wrong_database_is_not_stamped(dirs, answer):  # noqa: F811
+    server = Weekly(dirs[1], answer)
+    assert act(dirs, server) != 0
+    assert not (dirs[1] / "restore-test.ok").exists()
+    assert "down --volumes" in server.lines()[-1]
+
+
+@pytest.mark.parametrize("failing", ["up --wait", "pg_restore", "restic restore"])
+def test_nothing_is_left_after_a_failure(dirs, failing):  # noqa: F811
+    server = Weekly(dirs[1], failing=failing)
+    assert act(dirs, server) != 0
+    assert not (dirs[1] / "restore-test.ok").exists()
+    if failing != "restic restore":
+        assert "down --volumes" in server.lines()[-1]
+
+
+def test_every_command_names_the_test_project(dirs):  # noqa: F811
+    server = Weekly(dirs[1])
+    act(dirs, server)
+    for command in server.commands:
+        assert command[:4] == ["docker", "compose", "--project-name", "fastapi-restore-test"]
+        assert str(ROOT / "compose.restore-test.yaml") in command
+
+
+def test_the_live_project_is_never_removed():
+    for project in ("fastapi-prod", "fastapi-prod-2", "other"):
+        stack = type("S", (), {"project": project, "current": None})()
+        with pytest.raises(weekly["DeployError"], match="refusing"):
+            weekly["_remove"](stack)
+
+
+def test_the_test_stack_shares_nothing_with_the_live_one():
+    live = yaml.safe_load((ROOT / "compose.prod.yaml").read_text())
+    test = yaml.safe_load((ROOT / "compose.restore-test.yaml").read_text())
+    assert test["name"] == weekly["PROJECT"] != live["name"]
+    assert "volumes" not in test and "networks" not in test
+    assert test["services"]["db"]["network_mode"] == "none"
+    assert test["services"]["db"]["volumes"] == ["/var/lib/postgresql"]
+    for name, body in test["services"].items():
+        assert "ports" not in body and "container_name" not in body, name
+    assert test["services"]["restic"]["image"] == live["services"]["restic"]["image"]

@@ -160,9 +160,12 @@ def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
         raise DeployError("the dump does not match its manifest")
 
 
-def fetch_snapshot(stack, release: Path, snapshot: str) -> Path:
-    """The folder of one backup, restored from the repository into <state>/restore."""
-    target = stack.state / "restore"
+def fetch_snapshot(stack, release: Path, snapshot: str, folder: str = "restore") -> Path:
+    """The folder of one backup, restored from the repository into <state>/<folder>.
+
+    The Compose file mounts that folder at /restore.
+    """
+    target = stack.state / folder
     target.mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
     for left in target.iterdir():
         shutil.rmtree(left) if left.is_dir() else left.unlink()
