@@ -147,7 +147,7 @@ def _check_existing(config: Path, domain: str) -> None:
     saved = _read_env(path)
     if missing := [key for key in PROD_ENV_KEYS if not saved.get(key)]:
         raise ValueError(
-            f"{path} has no {', '.join(missing)}: restore it from your copy. "
+            f"{path} has no {', '.join(missing)}: put the old values back. "
             "Remove it only if nothing was ever deployed: new secrets do not open an old database."
         )
     if saved["DOMAIN"] != domain:
