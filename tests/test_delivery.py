@@ -16,7 +16,7 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 CI = WORKFLOW_DIR / "ci.yml"
 GITOPS = WORKFLOW_DIR / "gitops.yml"
 SCRIPT = ".github/scripts/publish_images.sh"
-GATES = ("lint", "test", "ai-qa", "image")
+GATES = ("lint", "audit", "test", "ai-qa", "image")
 
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
@@ -43,6 +43,14 @@ SAVE_RUN = (
     'docker save --output "images-${{ matrix.arch }}.tar" '
     '"$APP_IMAGE" "$POSTGRES_IMAGE" "$SIMULATOR_IMAGE"'
 )
+# The audit job's only commands: the runtime packages as the image installs them, then OSV.
+AUDIT_RUNS = [
+    "uv python install 3.13",
+    "uv export --locked --no-dev --no-emit-project --no-hashes"
+    ' --output-file "$RUNNER_TEMP/runtime.txt"',
+    "uv run --no-project --python 3.13 python scripts/audit_dependencies.py"
+    ' "$RUNNER_TEMP/runtime.txt"',
+]
 # The image job's only build commands. Each context holds one Dockerfile in DOCKERFILES,
 # so a new Dockerfile cannot be built without changing this list.
 IMAGE_BUILDS = [
@@ -307,6 +315,17 @@ def rule_image_order(workflow: dict) -> None:
     assert _action(steps[steps.index(save) + 1]) == "actions/upload-artifact"
 
 
+def rule_audit_job(workflow: dict) -> None:
+    job = workflow["jobs"]["audit"]
+    # Nothing that could skip it, soften it, or hand it more than a read-only token.
+    assert set(job) == {"runs-on", "timeout-minutes", "steps"}
+    steps = job["steps"]
+    assert [_action(step) for step in steps[:2]] == ["actions/checkout", "astral-sh/setup-uv"]
+    assert steps[0]["with"] == {"persist-credentials": False}
+    assert steps[1]["with"] == {"version": "0.13.6"}
+    assert steps[2:] == [{"run": run} for run in AUDIT_RUNS]
+
+
 CI_RULES: list[Callable[[dict], None]] = [
     rule_read_only,
     rule_pins,
@@ -317,6 +336,7 @@ CI_RULES: list[Callable[[dict], None]] = [
     rule_publish_steps,
     rule_gates_cannot_be_skipped,
     rule_image_order,
+    rule_audit_job,
 ]
 
 
@@ -331,6 +351,8 @@ SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 CHECKOUT = f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
 LINT_RUN = "      - run: uv run --locked ruff check .\n"
 SAVE = "      - name: Save the tested images\n"
+AUDIT = ' python scripts/audit_dependencies.py "$RUNNER_TEMP/runtime.txt"\n'
+AUDIT_JOB = "  audit:\n"
 SMOKE = f"      - name: {SMOKE_STEP}\n"
 LOGIN = "      - name: Log in to GHCR\n"
 DISPATCH = "  workflow_dispatch:\n"
@@ -461,7 +483,15 @@ BAD_EDITS = [
     ("run-trigger", rule_triggers, DISPATCH, DISPATCH + "  workflow_run:\n"),
     ("any-branch", rule_triggers, "    branches: [main]", '    branches: ["**"]'),
     ("tag-push", rule_triggers, "    branches: [main]", '    branches: [main]\n    tags: ["*"]'),
-    ("no-gate", rule_publish_gate, "needs: [lint, test, ai-qa, image]", "needs: [lint]"),
+    ("no-gate", rule_publish_gate, "needs: [lint, audit, test, ai-qa, image]", "needs: [lint]"),
+    ("no-audit-gate", rule_publish_gate, "lint, audit, test", "lint, test"),
+    ("audit-or-true", rule_audit_job, AUDIT, AUDIT[:-1] + " || true\n"),
+    ("audit-ignored", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    continue-on-error: true\n"),
+    ("audit-if", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    if: false\n"),
+    ("audit-other-list", rule_audit_job, AUDIT, AUDIT[:-1] + " --ignore-file x.toml\n"),
+    ("audit-one-package", rule_audit_job, "--no-emit-project", "--only-group dev"),
+    ("audit-unlocked", rule_audit_job, "uv export --locked", "uv export"),
+    ("audit-token", rule_audit_job, AUDIT, AUDIT + "        env: {T: '${{ github.token }}'}\n"),
     ("any-event", rule_publish_gate, "github.event_name == 'push' && ", ""),
     (
         "other-ref",
