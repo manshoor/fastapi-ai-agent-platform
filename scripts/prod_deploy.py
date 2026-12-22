@@ -90,6 +90,8 @@ PROJECT = "fastapi-prod"
 WAIT_SECONDS = 600
 # In the state folder while the edge is stopped on purpose. prod_certs.py reads the name.
 EDGE_STOPPED = "edge.stopped"
+# Between two looks at the containers: long enough for a service that cannot start to show it.
+SETTLE_SECONDS = 30
 # Seconds, by the word that names the step. Kept by a process of its own, so that a
 # command left over from a killed run still ends and frees the lock.
 TIME_LIMITS = {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "stop": 600}
@@ -238,6 +240,23 @@ def _write_release(path: Path, release: _Release) -> None:
     scratch = path.with_name(path.name + ".tmp")
     scratch.write_text("\n".join(lines) + "\n")
     scratch.replace(path)
+
+
+# The mailer's own settings class, so that it cannot accept less than the mailer does. Only
+# the names of bad settings are printed: a value may be a password.
+MAIL_PROBE = """\
+import sys
+from pydantic import ValidationError
+from app.mail.config import MailSettings
+
+try:
+    MailSettings()
+except ValidationError as error:
+    for found in error.errors():
+        name = ".".join(str(part) for part in found["loc"]) or found["msg"]
+        print(f"mail.env: the mailer refuses {name}", file=sys.stderr)
+    sys.exit(1)
+"""
 
 
 class _Stop:
@@ -465,6 +484,16 @@ class _Deployer:
         _write_release(self.candidate, release)
         self._compose(self.candidate, "--profile", "ops", "pull", "--quiet")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "release-check")
+        probe = ["run", "--rm", "--no-deps", "mailer", "python", "-c", MAIL_PROBE]
+        try:
+            self._compose(self.candidate, *probe)
+        except DeployError:
+            # A stop stays a stop.
+            if self.stop.stopped:
+                raise
+            raise DeployError(
+                "the mailer would not start with mail.env: nothing is changed"
+            ) from None
 
     # Changes
 
@@ -528,6 +557,23 @@ class _Deployer:
             ):
                 raise DeployError(f"{service} does not run the verified image")
 
+    def _states(self, release: Path) -> dict[str, list[str]]:
+        inspect = ["docker", "inspect", "--format", "{{.State.Status}} {{.RestartCount}}"]
+        return {
+            f"{service} {container}": self._ok([*inspect, container]).split()
+            for service in ("edge", *APP_SERVICES, *STORES)
+            for container in self._containers(release, service)
+        }
+
+    def _check_stable(self, release: Path) -> None:
+        """`up --wait` is content with a service that starts, dies and starts again."""
+        before = self._states(release)
+        self._ok(["sleep", str(SETTLE_SECONDS)])
+        for name, state in self._states(release).items():
+            if state[0] != "running" or state != before.get(name):
+                service = name.split()[0]
+                raise DeployError(f"{service} keeps restarting: read `docker logs` of it")
+
     @property
     def marker(self) -> Path:
         return self.state / EDGE_STOPPED
@@ -583,6 +629,7 @@ class _Deployer:
         self.switching = True
         try:
             self._serve(self.candidate)
+            self._check_stable(self.candidate)
         except DeployError as error:
             self.stop.ignore()
             if not self.current.exists():
@@ -595,6 +642,13 @@ class _Deployer:
                 self.stack = candidate
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
+            try:
+                self._check_stable(self.current)
+            except DeployError as again:
+                # The site answers: taking it offline would help nobody.
+                raise DeployError(
+                    f"{error}. The previous app is running again, but {again}"
+                ) from None
             raise DeployError(f"{error}. The previous app is running again") from None
         self.candidate.replace(self.current)
         self._point_current(self.stack.parent)

@@ -59,6 +59,9 @@ class Server:
         self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
         # The image of the database container, when it is not the recorded one.
         self.database_image = ""
+        self.restarting: set[str] = set()
+        self.crashing: set[str] = set()
+        self.restarts = 0
         # (a part of a command, the signal that arrives while it runs)
         self.signals: list[tuple[str, signal.Signals]] = []
         # Services that are not running, and those the new file would recreate.
@@ -117,6 +120,15 @@ class Server:
             return f"{command[-1]} hash-{command[-1]}\n"
         if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
             return (self.database_image or self._pin("POSTGRES_IMAGE")) + "\n"
+        if ".State.Status" in line:
+            service = command[-1].removeprefix("id-")
+            if service in self.restarting:
+                return "restarting 3\n"
+            if service in self.crashing:
+                # One more restart at each look.
+                self.restarts += 1
+                return f"running {self.restarts}\n"
+            return "running 0\n"
         if "config-hash" in line:
             service = command[-1].removeprefix("id-")
             return "older\n" if service in self.changed else f"hash-{service}\n"
@@ -594,7 +606,7 @@ def test_a_stopped_deploy_leaves_the_site_up(dirs, capsys, no_redirect, step, st
     assert act(dirs, server, "deploy", NEW) != 0
     errors = capsys.readouterr().err
     assert f"stopped by {stop.name}" in errors and f"deploy {NEW}" in errors
-    edge = [line for line in server.lines() if line.endswith((" edge",))]
+    edge = [line for line in server.lines() if line.endswith((" edge",)) and " ps " not in line]
     # Either the edge was never stopped, or it was started again.
     assert not edge or "--force-recreate" in edge[-1]
     assert release(dirs[1])["APP_COMMIT"] == OLD
@@ -606,7 +618,10 @@ def test_a_second_signal_does_not_cut_the_way_back(dirs, no_redirect):
     # The second one arrives while the previous app is being put back.
     server.signals = [("no-deps api worker", signal.SIGINT), ("exec -T api python", signal.SIGINT)]
     assert act(dirs, server, "deploy", NEW) != 0
-    assert "--force-recreate" in [line for line in server.lines() if line.endswith(" edge")][-1]
+    assert (
+        "--force-recreate"
+        in [line for line in server.lines() if line.endswith(" edge") and " ps " not in line][-1]
+    )
 
 
 def test_a_stopped_first_install_says_what_to_run(dirs, capsys):
@@ -897,7 +912,11 @@ def test_a_recovery_that_fails_the_smoke_test_closes_the_edge(dirs, monkeypatch)
     free_space(monkeypatch, 1)
     server = Down(failing="prod_smoke.py --domain")
     assert act(dirs, server, "deploy", NEW) != 0
-    edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
+    edge = [
+        line
+        for line in server.lines()
+        if line.endswith((" edge", " edge api")) and " ps " not in line
+    ]
     assert " stop " in edge[-1] and marker.exists()
 
 
@@ -966,7 +985,11 @@ def test_a_signal_cannot_leave_a_failed_release_open(dirs, monkeypatch, capsys):
 
     monkeypatch.setattr(Path, "touch", interrupted)
     assert act(dirs, server, "deploy", NEW) != 0
-    edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
+    edge = [
+        line
+        for line in server.lines()
+        if line.endswith((" edge", " edge api")) and " ps " not in line
+    ]
     assert " stop " in edge[-1] and not server.ran("git fetch")
     assert "stopped by SIGINT" in capsys.readouterr().err
 
@@ -1199,3 +1222,96 @@ def test_the_smoke_verifies_the_certificate_for_the_domain(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("service", ["mailer", "worker", "redis"])
+@pytest.mark.parametrize("state", ["restarting", "crashing"])
+def test_a_service_that_keeps_restarting_is_not_a_success(dirs, capsys, service, state):
+    installed(dirs)
+    server = Server()
+    getattr(server, state).add(service)
+    assert act(dirs, server, "deploy", NEW) != 0
+    printed = capsys.readouterr()
+    assert f"{service} keeps restarting" in printed.err and "DONE" not in printed.out.split()[-3:]
+    # The way back ran, and says that it is no better.
+    assert "previous app is running again" in printed.err and server.ran("sleep ")
+    assert dict(deploy["_read_env"](dirs[1] / "release.env"))["APP_COMMIT"] == OLD
+
+
+def test_a_healthy_deploy_looks_twice(dirs):
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    looks = [i for i, line in enumerate(server.lines()) if ".State.Status" in line]
+    wait = server.index("sleep ")
+    assert looks[0] < wait < looks[-1]
+    assert server.index("prod_smoke.py --domain") < looks[0]
+
+
+@pytest.mark.parametrize("command", [("deploy", NEW), ("rollback", FLOOR)])
+def test_mail_settings_the_mailer_refuses_stop_the_run(dirs, capsys, command):
+    installed(dirs)
+    server = Server(head=command[1], failing="mailer python -c")
+    assert act(dirs, server, *command) != 0
+    assert "the mailer would not start" in capsys.readouterr().err
+    assert not server.ran("stop edge") and not server.ran("pg_dump")
+
+
+@pytest.mark.parametrize(
+    ("sender", "accepted"),
+    [("no-reply@example.com", True), ("a@example.test", False), ("a@host.local", False)],
+)
+def test_the_mail_probe_is_the_mailers_own_check(sender, accepted):
+    env = {
+        "DATABASE_URL": "postgresql+asyncpg://app:local-fake@db:5432/app",
+        "SMTP_HOST": "smtp.example.com",
+        "SMTP_FROM": sender,
+        "SMTP_PASSWORD": "local-fake-secret",
+        "SMTP_USERNAME": "user",
+        "PATH": os.environ["PATH"],
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", deploy["MAIL_PROBE"]],
+        env=env,
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert (done.returncode == 0) == accepted, done.stderr
+    assert "local-fake" not in done.stdout + done.stderr
+    assert accepted or "smtp_from" in done.stderr
+
+
+def test_the_marker_is_written_before_the_edge_stops(dirs):
+    """A kill between the two must not leave a stopped edge unmarked."""
+    marker = dirs[1] / "edge.stopped"
+    seen = []
+
+    class Looking(Server):
+        def run(self, command, output=None):
+            if "stop edge" in " ".join(command):
+                seen.append(marker.exists())
+            return super().run(command, output)
+
+    assert act(dirs, Looking(), "deploy", NEW) == 0
+    failing = Looking(failing=["prod_smoke.py --domain"])
+    assert act(dirs, failing, "deploy", NEW) != 0
+    # Before the app starts, on the way back, and on a first install taken offline.
+    assert len(seen) >= 3 and all(seen)
+
+
+def test_an_empty_dump_is_refused(dirs, capsys):
+    installed(dirs)
+    before = backups(dirs[1])
+
+    class Empty(Server):
+        def run(self, command, output=None):
+            result = super().run(command, output)
+            if output and "pg_dump" in command:
+                output.write_bytes(b"")
+            return result
+
+    server = Empty()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert "the backup is empty" in capsys.readouterr().err
+    assert not server.ran("stop edge") and not server.ran("no-deps migrate")
+    assert backups(dirs[1]) == before
