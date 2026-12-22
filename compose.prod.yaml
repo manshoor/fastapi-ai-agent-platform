@@ -1,0 +1,361 @@
+# Production stack for one Linux server. Standalone: never merge it with another Compose file
+# (the CI rehearsal adds its own overlay). Published images only; nothing is built here.
+#
+#   internet --80/443--> edge --web--> api --data--> db
+#                                      api --cache-> redis
+#   dispatcher, worker --data--> db    --queue--> kafka
+#   worker, mailer --egress--> OpenAI, SMTP        certbot --acme--> Let's Encrypt
+#
+# scripts/init_prod_env.py writes the config folder (/etc/fastapi, secrets) and the state
+# folder (/var/lib/fastapi, certificates and the released image digests).
+name: fastapi-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  logging: *logging
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-db-environment: &db-environment
+  DB_HOST: db
+  DB_PORT: "5432"
+  DB_NAME: app
+  DB_USER: app
+  DB_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init_prod_env.py and pass --env-file prod.env}
+
+# One set of launch settings for every app process, so their limits agree.
+x-app-environment: &app-environment
+  <<: *db-environment
+  AI_ENABLED: "true"
+  RAG_ENABLED: "false"
+  ASSISTANT_ENABLED: "false"
+  AUTH_REGISTRATION_MODE: invite
+  AUTH_EMAIL_VERIFICATION_REQUIRED: "true"
+  # Two password hashes run at once; 100 ms of queueing refuses ordinary bursts.
+  AUTH_HASH_QUEUE_TIMEOUT_SECONDS: "1"
+  ITEM_OWNER_LIMIT: "1000"
+  AI_OWNER_DAILY_LIMIT: "20"
+  AI_GLOBAL_DAILY_LIMIT: "500"
+  # A rewrite that has waited 15 minutes is given up (default: one day).
+  AI_QUEUE_TIMEOUT_SECONDS: "900"
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+
+# Role health checks probe broker reachability; Kafka's own check reads metadata.
+x-queue-healthcheck: &queue-healthcheck
+  test: ["CMD", "python", "-c", "import socket; socket.create_connection(('kafka',9092),timeout=2).close()"]
+  interval: 10s
+  timeout: 3s
+  retries: 3
+  start_period: 15s
+
+services:
+  edge:
+    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    # nginx itself, without the image's entrypoint scripts: they edit a read-only root.
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=64m
+      - /tmp:size=1m
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # The master chowns its temp folders, starts workers as nginx and reads the 0600 key.
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, NET_BIND_SERVICE]
+    mem_limit: 128m
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ./docker/edge/nginx.prod.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/edge
+        target: /etc/nginx/domain
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/tls
+        target: /etc/nginx/tls
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/acme
+        target: /var/www/acme
+        read_only: true
+        bind: {create_host_path: false}
+    ports:
+      - "${PROD_HTTP_PORT:-80}:80"
+      - "${PROD_HTTPS_PORT:-443}:443"
+    networks: [public, web]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8081/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 10s
+
+  certbot:
+    profiles: [ops]
+    image: certbot/certbot:v5.10.0@sha256:c5698da859429ccee0fcc299a8000368198222d1f9e789ab6e388b491e8ce06d
+    environment:
+      TLS_DIR: /tls
+    volumes:
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/letsencrypt
+        target: /etc/letsencrypt
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/acme
+        target: /var/www/acme
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/tls
+        target: /tls
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./docker/edge/install-cert.sh
+        target: /hooks/install-cert.sh
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [acme]
+    mem_limit: 256m
+    restart: "no"
+    logging: *logging
+
+  db:
+    image: ${POSTGRES_IMAGE:-release.invalid/postgres:unset}
+    command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=512MB"]
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init_prod_env.py}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks: [data]
+    shm_size: 256m
+    mem_limit: 2g
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    logging: *logging
+
+  redis:
+    image: redis:7.4.11@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "no", "--save", ""]
+    networks: [cache]
+    mem_limit: 192m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    logging: *logging
+
+  kafka:
+    image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks: [queue]
+    mem_limit: 1g
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      # A small heap: the check is a second JVM inside the broker's memory limit.
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx128m /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list"]
+      interval: 30s
+      start_interval: 5s
+      start_period: 60s
+      timeout: 15s
+      retries: 5
+    logging: *logging
+
+  topic-init:
+    image: apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in ai.item-rewrite.requested.v1 ai.item-rewrite.dead-letter.v1; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions 6 --replication-factor 1 --config retention.ms=86400000 --config retention.bytes=67108864 --config segment.bytes=16777216 --config max.message.bytes=65536
+          description=$$(/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic "$$topic")
+          [[ "$$description" == *"PartitionCount: 6"* ]] || { echo 'Topic requires exactly six partitions' >&2; exit 1; }
+        done
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks: [queue]
+    mem_limit: 512m
+    restart: "no"
+    logging: *logging
+
+  # An image that does not know these settings would ignore them and run open: sign-up
+  # without invites, rewrites without a daily limit. api and worker wait for this check.
+  release-check:
+    <<: *hardening
+    image: ${APP_IMAGE:-release.invalid/app:unset}
+    command:
+      - python
+      - -c
+      - |
+        import sys
+
+        from app.ai.config import AISettings
+        from app.config import Settings
+
+        guards = {"auth_registration_mode", "auth_email_verification_required",
+                  "item_owner_limit", "ai_owner_daily_limit", "ai_global_daily_limit"}
+        missing = sorted(guards - set(Settings.model_fields) - set(AISettings.model_fields))
+        if missing:
+            sys.exit("Image lacks launch protections: " + ", ".join(missing))
+    networks: [queue]
+    mem_limit: 256m
+    restart: "no"
+
+  # Its own image pin: after a rollback it stays ahead of the app.
+  migrate:
+    <<: *hardening
+    image: ${MIGRATE_IMAGE:-release.invalid/migrate:unset}
+    environment: *db-environment
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [data]
+    mem_limit: 512m
+    restart: "no"
+
+  api:
+    <<: *hardening
+    image: ${APP_IMAGE:-release.invalid/app:unset}
+    environment:
+      <<: *app-environment
+      DB_POOL_SIZE: "10"
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?Run scripts/init_prod_env.py}
+      AUTH_TOKEN_TTL_SECONDS: "900"
+    depends_on:
+      release-check:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    networks: [web, data, cache]
+    mem_limit: 768m
+    restart: unless-stopped
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+      start_interval: 2s
+
+  dispatcher:
+    <<: *hardening
+    image: ${APP_IMAGE:-release.invalid/app:unset}
+    environment:
+      <<: *app-environment
+      DB_POOL_SIZE: "4"
+    command: ["python", "-m", "app.ai.dispatcher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      topic-init:
+        condition: service_completed_successfully
+    networks: [data, queue]
+    mem_limit: 512m
+    restart: unless-stopped
+    stop_grace_period: 50s
+    healthcheck: *queue-healthcheck
+
+  worker:
+    <<: *hardening
+    image: ${APP_IMAGE:-release.invalid/app:unset}
+    environment:
+      <<: *app-environment
+      DB_POOL_SIZE: "4"
+      OPENAI_BASE_URL: https://api.openai.com/v1
+    # OPENAI_API_KEY, typed by the operator. No other service reads this file.
+    env_file:
+      - path: ${PROD_CONFIG_DIR:-/etc/fastapi}/openai.env
+        format: raw
+    command: ["python", "-m", "app.ai.worker"]
+    depends_on:
+      release-check:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+      topic-init:
+        condition: service_completed_successfully
+    networks: [data, queue, egress]
+    mem_limit: 512m
+    restart: unless-stopped
+    stop_grace_period: 50s
+    healthcheck: *queue-healthcheck
+
+  mailer:
+    <<: *hardening
+    image: ${APP_IMAGE:-release.invalid/app:unset}
+    environment:
+      <<: *app-environment
+      DB_POOL_SIZE: "2"
+    # SMTP settings, typed by the operator. No other service reads this file.
+    env_file:
+      - path: ${PROD_CONFIG_DIR:-/etc/fastapi}/mail.env
+        format: raw
+    command: ["python", "-m", "app.mail.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [data, egress]
+    mem_limit: 256m
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  postgres_data:
+  kafka_data:
+
+networks:
+  # The edge publishes its ports from here.
+  public: {}
+  web: {internal: true}
+  data: {internal: true}
+  cache: {internal: true}
+  queue: {internal: true}
+  egress: {}
+  acme: {}

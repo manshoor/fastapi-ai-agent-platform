@@ -33,9 +33,10 @@ class StrictSchema(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
 
-class RegisterRequest(StrictSchema):
+class EmailRequest(StrictSchema):
+    """An email address, normalized the same way everywhere."""
+
     email: EmailStr
-    password: Password = Field(repr=False)
 
     @field_validator("email", mode="before")
     @classmethod
@@ -51,6 +52,27 @@ class RegisterRequest(StrictSchema):
         return normalized
 
 
+OpaqueToken = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class RegisterRequest(EmailRequest):
+    password: Password = Field(repr=False)
+    invite_code: OpaqueToken | None = Field(default=None, repr=False)
+
+
+class RefreshRequest(StrictSchema):
+    refresh_token: OpaqueToken = Field(repr=False)
+
+
+class PasswordChangeRequest(StrictSchema):
+    current_password: Password = Field(repr=False)
+    new_password: Password = Field(repr=False)
+
+
+class AccountDeleteRequest(StrictSchema):
+    password: Password = Field(repr=False)
+
+
 class UserResponse(StrictSchema):
     id: UUID
     email: EmailStr
@@ -61,6 +83,7 @@ class TokenResponse(StrictSchema):
     access_token: str = Field(repr=False)
     token_type: str = "bearer"
     expires_in: int
+    refresh_token: str = Field(repr=False)
 
 
 class ItemCreate(StrictSchema):

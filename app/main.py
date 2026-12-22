@@ -65,6 +65,10 @@ _VALIDATION_LOCATIONS = frozenset(
         "message",
         "action_id",
         "building_id",
+        "invite_code",
+        "refresh_token",
+        "current_password",
+        "new_password",
     }
 )
 _VALIDATION_MESSAGES = {

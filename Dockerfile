@@ -11,12 +11,13 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
-# OCR for scanned PDF pages: pdftoppm renders a page, tesseract reads it. Pinned.
+# OCR for scanned PDF pages: pdftoppm renders a page, tesseract reads it. No version pins:
+# Debian deletes the old version with each security update, and a pin would break the build.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        tesseract-ocr=5.3.0-2 \
-        tesseract-ocr-eng=1:4.1.0-2 \
-        poppler-utils=22.12.0-2+deb12u3 \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 10001 app
 COPY pyproject.toml uv.lock ./
@@ -48,6 +49,9 @@ COPY --chown=app:app compose.ai.langfuse.yaml ./
 COPY --chown=app:app .github ./.github
 COPY --chown=app:app Dockerfile ./
 COPY --chown=app:app docker/postgres/Dockerfile ./docker/postgres/
+# Read by the production stack tests.
+COPY --chown=app:app compose.prod.yaml ./
+COPY --chown=app:app docker/edge ./docker/edge
 # Read by the GitOps script tests.
 COPY --chown=app:app deploy ./deploy
 RUN uv sync --locked --no-editable \
