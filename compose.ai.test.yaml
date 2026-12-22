@@ -53,7 +53,7 @@ x-processing-healthcheck: &processing-healthcheck
 
 services:
   db:
-    image: fastapi-crud-postgres:19rc1-pgvector-0.8.7
+    image: fastapi-crud-postgres:19.0-pgvector-0.8.7
     build: docker/postgres
     command: ["postgres", "-c", "max_connections=100"]
     environment:

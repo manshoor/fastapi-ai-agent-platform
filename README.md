@@ -2,7 +2,7 @@
 
 A local, runnable API with built-in accounts, PostgreSQL persistence, async SQLAlchemy, and Redis detail caching with **at most five seconds of cache staleness** under the assumptions below. An opt-in, isolated [durable item-rewrite stack](#durable-item-rewriting) adds Apache Kafka, an async OpenAI worker, and local OpenTelemetry verification. Python 3.13, uv, Docker Compose, and a reproducible Locust harness are included. The requested 15,000–30,000 concurrent-user target is **not verified capacity**.
 
-> **Local development/measurement only.** PostgreSQL is deliberately pinned to the user-selected prerelease `postgres:19rc1-bookworm`. Accept its prerelease risks; do not treat this stack as a production deployment. HTTP binds to loopback. The optional [TLS edge](#optional-tls-edge) adds local TLS and per-address request limits; it is not a production reverse proxy or abuse protection. CI publishes [container images](#container-images); nothing deploys them.
+> **Local development/measurement only.** PostgreSQL is pinned to `postgres:19.0-bookworm` with pgvector 0.8.7; volumes made with 19rc1 need a [dump and reload](#move-a-19rc1-volume-to-190). Do not treat this stack as a production deployment. HTTP binds to loopback. The optional [TLS edge](#optional-tls-edge) adds local TLS and per-address request limits; it is not a production reverse proxy or abuse protection. CI publishes [container images](#container-images); nothing deploys them.
 
 ## Start the stack
 
@@ -23,6 +23,54 @@ Open **http://localhost:8000/docs** for interactive OpenAPI documentation. The s
 Compose starts PostgreSQL and Redis, runs `alembic upgrade head` through the one-shot `migrate` service, then starts the API after migration succeeds. Migrations do not run inside each API worker. The default is one Uvicorn process, keep-alive 2 seconds, graceful shutdown 15 seconds. `Dockerfile` has a nonroot **runtime** target with locked, non-editable application dependencies and a **test** target that additionally includes dev dependencies, tests, and scripts; the `tools` profile uses the latter with the host UID/GID.
 
 The API publishes `127.0.0.1:${API_PORT:-8000}`. The current normal Compose configuration also publishes PostgreSQL at `127.0.0.1:5433`; Redis has no host port. The isolated benchmark and AI stacks publish no database/cache ports. PostgreSQL's named volume mounts **`/var/lib/postgresql`**, as required by the PG19 image layout (`PGDATA=/var/lib/postgresql/19/docker`). Redis is disposable: 128 MiB, allkeys-LRU eviction, no AOF or RDB persistence. `docker compose down` stops the stack without removing its database volume; do not use `down -v` unless deliberately discarding that project's data.
+
+## Move a 19rc1 volume to 19.0
+
+Volumes made with the earlier 19rc1 image need a dump and reload. PostgreSQL does not support running a release on prerelease data. In one test 19.0 did start on an rc1 volume and read it, so nothing stops you by accident: reload anyway, before you keep data in it.
+
+Run these from the repository root. They move the normal stack. For the AI stack use the values in the comments.
+
+```bash
+stack() { docker compose "$@"; }  # AI: docker compose --env-file .ai-local/.env -p fastapi-ai-local -f compose.ai.yaml "$@"
+DB=app                            # AI: app_ai (database and user)
+stack down                        # keeps the volume
+docker volume ls                  # normal: <directory>_postgres_data; AI: fastapi-ai-local_ai_postgres_data
+VOLUME=replace-with-the-volume-name
+```
+
+Build a temporary 19rc1 image and dump the database. The dump holds password hashes: keep it private and delete it when you are done. `artifacts/` is the private directory `scripts/init_env.py` creates.
+
+```bash
+docker build -t fastapi-crud-postgres:19rc1-dump - <<'EOF'
+FROM postgres:19rc1-bookworm@sha256:e698169ffdd3c23af2a1675d30f48eeab6883fb277bf5be6911ceac5cfaf760f
+ADD --checksum=sha256:8dca5bd2e86ae5fd5fd756936e6957739ac558cb512347de9e6410e1e706e157 https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/pgvector/postgresql-19-pgvector_0.8.7-1.pgdg12%2B1_amd64.deb /tmp/amd64.deb
+ADD --checksum=sha256:19087ee6ead5e232f810535fd1675809c12dd7c2e914de155a0970bab9526ded https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/pgvector/postgresql-19-pgvector_0.8.7-1.pgdg12%2B1_arm64.deb /tmp/arm64.deb
+RUN dpkg -i "/tmp/$(dpkg --print-architecture).deb"
+EOF
+docker run -d --rm --name rc1-dump -v "$VOLUME":/var/lib/postgresql fastapi-crud-postgres:19rc1-dump
+until docker exec rc1-dump pg_isready -h 127.0.0.1 -U "$DB" -d "$DB"; do sleep 1; done
+(umask 077 && docker exec rc1-dump pg_dump -U "$DB" -d "$DB" -Fc > artifacts/pg19rc1.dump)
+docker stop rc1-dump
+```
+
+Keep a copy of the old volume, then remove the original. Check that the dump exists and is not empty first.
+
+```bash
+test -s artifacts/pg19rc1.dump && docker volume create "${VOLUME}_rc1" &&
+  docker run --rm --network none -v "$VOLUME":/from:ro -v "${VOLUME}_rc1":/to fastapi-crud-postgres:19rc1-dump cp -a /from/. /to/ &&
+  docker volume rm "$VOLUME"
+```
+
+Start an empty 19.0 database, restore into it, then start the stack. The `pg_isready -h` loop waits past the first-start server, which listens on a local socket only.
+
+```bash
+stack up --build -d --wait db
+until stack exec -T db pg_isready -h 127.0.0.1 -U "$DB" -d "$DB"; do sleep 1; done
+stack exec -T db pg_restore -U "$DB" -d "$DB" --exit-on-error < artifacts/pg19rc1.dump
+stack up --build -d --wait api    # AI: api worker dispatcher
+```
+
+After you have checked your data, delete `artifacts/pg19rc1.dump` and the `_rc1` volume. The test projects hold throwaway data: discard their volumes with `down -v`.
 
 ## Use accounts and items
 
@@ -202,14 +250,14 @@ Every `main` commit whose CI passes is published to GHCR (GitHub's registry) as 
 | Image | Contents |
 | --- | --- |
 | `ghcr.io/manshoor/fastapi-ai-agent-platform` | The app: API, migrations, dispatchers, workers, connectors |
-| `ghcr.io/manshoor/fastapi-ai-agent-platform-postgres` | PostgreSQL 19 rc1 with pgvector |
+| `ghcr.io/manshoor/fastapi-ai-agent-platform-postgres` | PostgreSQL 19.0 with pgvector |
 | `ghcr.io/manshoor/fastapi-ai-agent-platform-simulator` | The fake OpenAI server (`Dockerfile` target `simulator`), for demos only |
 
 The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
 - `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
-- `publish` (`main` pushes only) needs `lint`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
+- `publish` (`main` pushes only) needs `lint`, `audit`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
 
 A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The script compresses the layers again on every run, so a re-run on an updated runner (another skopeo or compression library) can give other layer digests and be refused the same way. The fix in both cases is a new commit on `main`, which publishes normally.
 
@@ -228,6 +276,19 @@ To run local images with Compose, set `APP_IMAGE` and `POSTGRES_IMAGE`. The over
 ```bash
 docker compose -f compose.yaml -f compose.image.yaml up -d --wait api
 ```
+
+## Dependency audit
+
+The `audit` CI job fails on a known vulnerability in a locked runtime package, meaning what the runtime image installs (`uv export --no-dev`). `scripts/audit_dependencies.py` asks the public [OSV database](https://osv.dev) about each name and version. It does not check dev packages, base images or Debian packages. Run it the same way locally:
+
+```bash
+uv export --locked --no-dev --no-emit-project --no-hashes --output-file /tmp/runtime.txt
+uv run --locked python scripts/audit_dependencies.py /tmp/runtime.txt
+```
+
+- **Findings.** Upgrade the package. If there is no fixed release, check whether our code reaches the flaw, then add an `[[ignore]]` entry to `.github/audit-ignore.toml` with `id`, `package`, `reason` and `review_by`. The entry counts through `review_by`; the job fails again the next day. An OSV entry and its aliases can have separate IDs; list each one the job prints.
+- **OSV outage.** The script tries four times, then exits 2 and the job fails. `publish` needs the job, so nothing is published until you re-run it. There is no switch to skip it.
+- **New advisories** can turn the job red on a commit that changed no dependency. It runs only on pushes, pull requests and manual runs, not on a schedule.
 
 ## GitOps demo
 
@@ -286,7 +347,7 @@ Add `--postgres` to `promote` to move PostgreSQL too. `rollback` never moves `mi
 
 Argo CD's manifest is checked against an exact SHA-256. The images it names are tags, so `gitops_cluster.py` pins each to a digest, pulls it into the node with a short retry (Redis from Docker Hub if ECR fails), and runs it with pull policy `Never`. A new Argo CD version needs new digests in `ARGOCD_IMAGES`.
 
-This is a demo: PostgreSQL is a prerelease, there is one database pod and one Kafka pod, and no TLS. Network policies need a cluster network that enforces them (kind's does), and they never block a pod's traffic with its own node.
+This is a demo: its pinned PostgreSQL image is still 19 rc1 until a promotion moves it, there is one database pod and one Kafka pod, and no TLS. Network policies need a cluster network that enforces them (kind's does), and they never block a pod's traffic with its own node.
 
 ## Durable item rewriting
 
