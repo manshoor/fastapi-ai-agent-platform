@@ -1055,6 +1055,35 @@ def test_a_pinned_syntax_line_is_accepted():
     _check_base_images(f"# syntax=docker/dockerfile:1.10.0@{SYNTAX_DIGEST}\n" + text)
 
 
+# Package downloads
+
+PGVECTOR_DOCKERFILE = "docker/postgres/Dockerfile"
+# One ADD per architecture, with its own checksum: apt never verifies these files.
+CHECKED_ADD = re.compile(
+    r"^ADD --checksum=sha256:[0-9a-f]{64} +https://\S+_(amd64|arm64)\.deb ", re.MULTILINE
+)
+
+
+def _check_downloads(text: str) -> None:
+    # Continuation lines belong to their instruction.
+    instructions = re.sub(r"\\\n\s*", "", text)
+    assert sorted(CHECKED_ADD.findall(instructions)) == ["amd64", "arm64"]
+    # And nothing else fetches from the network.
+    assert len(re.findall(r"https?://\S+\.deb", instructions)) == 2
+
+
+def test_both_pgvector_downloads_keep_their_checksum():
+    _check_downloads((ROOT / PGVECTOR_DOCKERFILE).read_text())
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["amd64", "arm64"])
+def test_a_download_without_its_checksum_is_rejected(index):
+    text = (ROOT / PGVECTOR_DOCKERFILE).read_text()
+    checksum = re.findall(r"--checksum=sha256:[0-9a-f]{64} ", text)[index]
+    with pytest.raises(AssertionError):
+        _check_downloads(text.replace(checksum, ""))
+
+
 # Image build
 
 

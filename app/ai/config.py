@@ -25,6 +25,9 @@ class AISettings(DatabaseSettings, ProviderSettings):
     ai_enabled: bool = False
     ai_global_limit: int = Field(default=1000, ge=1, le=100000)
     ai_owner_limit: int = Field(default=5, ge=1, le=1000)
+    # Accepted rewrites per rolling 24 hours; the two above cap unfinished jobs.
+    ai_owner_daily_limit: int = Field(default=20, ge=1, le=100000)
+    ai_global_daily_limit: int = Field(default=500, ge=1, le=100000)
     ai_concurrency: int = Field(default=2, ge=1, le=32)
     ai_lease_seconds: float = Field(default=90, gt=0)
     ai_max_attempts: int = Field(default=3, ge=1, le=3)
