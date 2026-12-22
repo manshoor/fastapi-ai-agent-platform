@@ -282,3 +282,21 @@ def test_no_implicit_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     (tmp_path / ".env").write_text("DATABASE_URL=postgresql+asyncpg://u:p@db/app\n")
     with pytest.raises(ValidationError, match="Set DATABASE_URL or all five"):
         Settings()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # No "@host": the parser takes the password for a port.
+        "postgresql+asyncpg://app:hunter2secret/db",
+        "hunter2secret",
+    ],
+)
+def test_a_bad_url_error_is_fixed_text(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("DATABASE_URL", url)
+
+    with pytest.raises(ValidationError) as raised:
+        Settings()
+
+    assert "DATABASE_URL must be a valid SQLAlchemy URL" in str(raised.value)
+    assert "hunter2secret" not in str(raised.value)
