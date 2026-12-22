@@ -195,7 +195,7 @@ Mail is sent by a separate process, `python -m app.mail.worker`. The API only wr
 | `SMTP_HOST`, `SMTP_FROM` | Required. |
 | `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither; ASCII only. |
-| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. Bounds each network step and one whole send. |
+| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. Bounds each network step. One whole send gets four times this. |
 | `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
 | `MAIL_POLL_SECONDS` | 2. |
 

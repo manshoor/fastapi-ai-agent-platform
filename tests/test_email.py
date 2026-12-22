@@ -931,6 +931,7 @@ def fake_smtp(
     commands: list[str],
     replies: dict | None = None,
     implicit_tls: bool = False,
+    delay: float = 0,
 ):
     """One SMTP session. With no context it offers no STARTTLS."""
     listener = socket.create_server(("127.0.0.1", 0))
@@ -942,12 +943,13 @@ def fake_smtp(
         stream = connection.makefile("rwb")
 
         def reply(line: str) -> None:
+            time.sleep(delay)
             stream.write(f"{line}\r\n".encode())
             stream.flush()
 
         def drip() -> None:
             with contextlib.suppress(OSError):
-                for byte in b"250 " + b"x" * 20 + b"\r\n":
+                for byte in b"250 " + b"x" * 40 + b"\r\n":
                     stream.write(bytes([byte]))
                     stream.flush()
                     time.sleep(DRIP_SECONDS)
@@ -981,7 +983,8 @@ def fake_smtp(
                 reply("354 send")
                 while stream.readline() not in (b".\r\n", b""):
                     pass
-                reply("250 ok")
+                # What the server says about the message itself.
+                reply((replies or {}).get("BODY", "250 ok"))
             elif verb == "AUTH":
                 reply("235 ok")
             elif verb == "QUIT":
@@ -1103,7 +1106,7 @@ def test_a_dripping_server_cannot_outlast_the_send_deadline(
         with pytest.raises(smtp.ServerUnavailable, match="TimeoutError"):
             smtp.send(settings, message)
 
-    assert time.monotonic() - started < 2.5
+    assert time.monotonic() - started < smtp.send_budget(settings) + 1.5
 
 
 def test_a_sign_in_failure_names_the_error_class_and_not_the_server_text(tmp_path, monkeypatch):
@@ -1117,3 +1120,62 @@ def test_a_sign_in_failure_names_the_error_class_and_not_the_server_text(tmp_pat
 
     # The mailer logs this string.
     assert str(raised.value) == "SMTPAuthenticationError"
+
+
+def send_quickly_to(port: int) -> None:
+    """With a one second step timeout, so a test can pass the whole send's budget."""
+    settings = mail_settings(smtp_host="127.0.0.1", smtp_port=port, smtp_timeout_seconds=1)
+    smtp.send(settings, smtp.compose(settings, "to@example.com", "Subject", "Body\n"))
+
+
+def test_a_slow_server_with_every_step_in_time_gets_the_mail(tmp_path, monkeypatch):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+    commands: list[str] = []
+
+    with fake_smtp(server_context(cert, key), commands, delay=0.3) as port:
+        started = time.monotonic()
+        send_quickly_to(port)
+
+    # Longer in all than one step's timeout.
+    assert time.monotonic() - started > 1.5
+    assert "DATA tls=True" in commands
+
+
+def test_an_accepted_mail_is_sent_whatever_happens_after(tmp_path, monkeypatch):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+
+    with fake_smtp(server_context(cert, key), [], {"QUIT": DRIP}) as port:
+        send_quickly_to(port)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected", "code"),
+    [
+        ({"RCPT": "550 no such user"}, "RecipientRefused", 550),
+        ({"BODY": "554 rejected"}, "ReplyRefused", 554),
+        ({"MAIL": "550 sender refused"}, "ServerUnavailable", 550),
+    ],
+)
+def test_a_refusal_stays_a_refusal_when_the_deadline_passes_after_it(
+    tmp_path, monkeypatch, replies, expected, code
+):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+
+    # smtplib sends RSET after a refusal and waits for the answer.
+    with fake_smtp(server_context(cert, key), [], {**replies, "RSET": DRIP}) as port:
+        with pytest.raises(getattr(smtp, expected)) as raised:
+            send_quickly_to(port)
+
+    assert raised.value.code == code
+
+
+def test_the_whole_send_ends_well_before_the_lease_does():
+    limits = MailSettings.model_fields["smtp_timeout_seconds"].metadata
+    longest_step = next(limit.le for limit in limits if hasattr(limit, "le"))
+    budget = smtp.send_budget(mail_settings(smtp_timeout_seconds=longest_step))
+
+    # More than one step, and a third of the lease is left to prepare and settle.
+    assert longest_step < budget <= worker.LEASE.total_seconds() * 2 / 3

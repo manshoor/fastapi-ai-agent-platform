@@ -4,7 +4,8 @@
                                        -> a newer row of its kind exists: settle
                                        -> lease, attempts + 1, commit
     prepare   lock user -> draft a code that does not work yet, commit
-    send      SMTP over TLS in a thread, no transaction open
+    send      SMTP over TLS in a thread, no transaction open; the whole send has its own
+              deadline (`smtp.send_budget`), well inside the lease
     activate  accepted: lock user -> the code works, older ones of its kind are voided
     settle    fenced by the lease: sent or back off
 
@@ -40,7 +41,7 @@ logger = logging.getLogger("app.mail.worker")
 SessionFactory = async_sessionmaker[AsyncSession]
 # After this age a mail no longer helps: the user has to ask again.
 MAX_AGE = {EmailKind.VERIFY: timedelta(hours=24), EmailKind.RESET: timedelta(hours=1)}
-# Longer than any send: each socket operation is bounded by SMTP_TIMEOUT_SECONDS.
+# Longer than any send: see `smtp.send_budget`.
 LEASE = timedelta(minutes=3)
 FIRST_RETRY = timedelta(seconds=30)
 MAX_RETRY = timedelta(minutes=15)

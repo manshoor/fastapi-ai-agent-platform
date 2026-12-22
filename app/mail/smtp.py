@@ -12,6 +12,9 @@ from app.mail.config import MailSettings, SmtpSecurity
 
 # The first status code that means "do not try again".
 PERMANENT_REPLY = 500
+# A send takes about ten replies. All of it gets this many step timeouts, which at the
+# longest SMTP_TIMEOUT_SECONDS is still well inside the mailer's lease.
+SEND_TIMEOUT_STEPS = 4
 
 
 class SmtpStep(StrEnum):
@@ -181,24 +184,37 @@ def _deliver(settings: MailSettings, message: EmailMessage, deadline: _Deadline)
     except OSError as error:
         raise ServerUnavailable(type(error).__name__, SmtpStep.SEND) from None
     else:
-        # The mail is accepted: a failing goodbye must not send it again.
-        with contextlib.suppress(OSError):
+        # The mail is accepted: nothing after this may report it as unsent.
+        with contextlib.suppress(Exception):
             server.quit()
     finally:
         server.close()
 
 
+def send_budget(settings: MailSettings) -> float:
+    """Seconds one whole send may take, however many replies it waits for."""
+    return SEND_TIMEOUT_STEPS * settings.smtp_timeout_seconds
+
+
+def _is_refusal(error: Exception) -> bool:
+    """A 5xx the server did say: the clock does not change what it means."""
+    return isinstance(error, MailError) and (error.code or 0) >= PERMANENT_REPLY
+
+
 def send(settings: MailSettings, message: EmailMessage) -> None:
-    """Send one mail, in at most SMTP_TIMEOUT_SECONDS once connected.
+    """Send one mail within `send_budget`.
+
+    Returns once the server has accepted the message, even past the budget. A 5xx reply
+    keeps its meaning too; any other failure past the budget is ServerUnavailable.
 
     Raises ServerUnavailable, RecipientRefused, ReplyRefused, or the underlying error
     when only this mail failed and may succeed later.
     """
-    with _Deadline(settings.smtp_timeout_seconds) as deadline:
+    with _Deadline(send_budget(settings)) as deadline:
         try:
             _deliver(settings, message, deadline)
         except Exception as error:
-            if not deadline.expired:
+            if not deadline.expired or _is_refusal(error):
                 raise
             # Whatever the cut connection looked like, the server was too slow.
             step = getattr(error, "step", None) or SmtpStep.SEND
