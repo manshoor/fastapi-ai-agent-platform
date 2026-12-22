@@ -1,17 +1,18 @@
 """Deploy a released commit to this server, or move the app back.
 
-    sudo python3 scripts/prod_deploy.py deploy <commit> [--postgres]
+    sudo python3 scripts/prod_deploy.py deploy <commit> [--postgres] [--recreate-stores]
     sudo python3 scripts/prod_deploy.py rollback <commit>
 
 deploy    needs a clean checkout of the commit, so the Compose file matches the images.
 
-    check --> verify signatures --> pull --> release-check --> back up --> migrate
+    check --> verify signatures --> pull --> release-check --> dump --> migrate
           --> stop edge --> start app --> probe sign-up --> start edge --> smoke --> record
 
           A failure before the migration changes nothing. After it, the previous app is
           started again. If that fails too, or there is none, the site is taken offline.
 
-rollback  needs a clean checkout of its commit too, and moves only the app. The database and\n          its schema are never moved back.
+rollback  needs a clean checkout of its commit too, and moves only the app. The database
+          and its schema are never moved back.
 
 <state>/release.env records what runs; `migrate` is pinned apart from the app, so after a
 rollback it stays ahead. Nothing is built here and no registry or GitHub login is needed.
@@ -24,6 +25,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -52,6 +54,8 @@ POSTGRES_IMAGE = f"{IMAGE}-postgres"
 WORKFLOW = f"{REPOSITORY}/.github/workflows/ci.yml"
 ATTESTATIONS = f"https://api.github.com/repos/{REPOSITORY}/attestations/"
 APP_SERVICES = ("api", "worker", "dispatcher", "mailer")
+# They hold state or connections: recreating one is asked for by name.
+STORES = ("db", "redis", "kafka")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
@@ -355,8 +359,26 @@ class _Deployer:
         # Always --no-deps: an old image cannot run `alembic upgrade` on a newer schema.
         self._compose(release, "up", "--wait", "--detach", *arguments)
 
+    def _database_runs(self, release: Path) -> bool:
+        return bool(self._compose(release, "ps", "--status", "running", "--quiet", "db").strip())
+
+    def _would_recreate(self, release: Path) -> list[str]:
+        """The stores whose container differs from what this release describes."""
+        label = '{{index .Config.Labels "com.docker.compose.config-hash"}}'
+        changed = []
+        for service in STORES:
+            containers = self._containers(release, service)
+            if not containers:
+                continue
+            wanted = self._compose(release, "config", "--hash", service).split()[-1]
+            if any(
+                self._ok(["docker", "inspect", "--format", label, container]).strip() != wanted
+                for container in containers
+            ):
+                changed.append(service)
+        return changed
+
     def _back_up(self, release: Path, commit: str) -> None:
-        self._up(release, "--no-deps", "db")
         folder = self.state / "backups"
         folder.mkdir(mode=PRIVATE_DIR, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
@@ -428,24 +450,37 @@ class _Deployer:
             raise DeployError(f"{error}. The previous app is running again") from None
         self.candidate.replace(self.current)
 
-    def deploy(self, commit: str, postgres: bool) -> None:
+    def deploy(self, commit: str, options: argparse.Namespace) -> None:
         self._check_commit(commit)
         self._check_checkout(commit)
         self._check_host()
         running = _read_release(self.current)
         if running and not self._is_ancestor(running.migrate.commit, commit):
             raise DeployError("older than the database schema: use rollback")
+        if running and not self._database_runs(self.current):
+            start = shlex.join(self._command(self.current, "up", "--detach", "--no-deps", "db"))
+            raise DeployError(
+                f"the database is not running, so it cannot be dumped. Start: {start}"
+            )
 
         app = self._verified(IMAGE, commit)
-        if running and not postgres:
+        if running and not options.postgres:
             database = running.postgres
         else:
             database = self._verified(POSTGRES_IMAGE, commit)
         release = _Release(app=app, migrate=app, postgres=database)
         self._prepare(release)
 
-        # Backed up by the database that is running, before anything touches it.
-        self._back_up(self.current if running else self.candidate, commit)
+        # Dumped from the database that is running, before anything is started. A first
+        # install has one only if an earlier attempt was stopped.
+        dumped = self.current if running else self.candidate
+        if running or self._database_runs(dumped):
+            self._back_up(dumped, commit)
+        if not options.recreate_stores and (changed := self._would_recreate(self.candidate)):
+            raise DeployError(
+                f"this release would recreate {', '.join(changed)}, which restarts them. "
+                "Nothing was changed. Run again with --recreate-stores"
+            )
         self._up(self.candidate, "--no-deps", "db")
         if running:
             # The database now runs this image: a later deploy must not move it back.
@@ -508,6 +543,11 @@ def main(
     deploy = actions.add_parser("deploy")
     deploy.add_argument("commit")
     deploy.add_argument("--postgres", action="store_true", help="also move the database image")
+    deploy.add_argument(
+        "--recreate-stores",
+        action="store_true",
+        help="allow db, redis or kafka to be recreated",
+    )
     actions.add_parser("rollback").add_argument("commit")
     args = parser.parse_args(argv)
     deployer = None
@@ -517,7 +557,7 @@ def main(
         deployer = _Deployer(args.config_dir, run, fetch, first_release, project)
         with _one_at_a_time(deployer.state), _stop_signals(deployer.stop):
             if args.action == "deploy":
-                deployer.deploy(args.commit, args.postgres)
+                deployer.deploy(args.commit, args)
             else:
                 deployer.rollback(args.commit)
     except (DeployError, OSError) as error:

@@ -57,6 +57,9 @@ class Server:
         self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
         # (a part of a command, the signal that arrives while it runs)
         self.signals: list[tuple[str, signal.Signals]] = []
+        # Services that are not running, and those the new file would recreate.
+        self.down: set[str] = set()
+        self.changed: set[str] = set()
         self.commands: list[list[str]] = []
         # The release file each compose command read, as it was at that moment.
         self.environments: list[str] = []
@@ -99,7 +102,14 @@ class Server:
         if line.startswith("docker compose version"):
             return self.compose_version + "\n"
         if command[:2] == ["docker", "compose"] and "ps" in command:
-            return f"id-{command[-1]}\n"
+            return (
+                "" if "running" in command and command[-1] in self.down else f"id-{command[-1]}\n"
+            )
+        if "config" in command and "--hash" in command:
+            return f"{command[-1]} hash-{command[-1]}\n"
+        if "config-hash" in line:
+            service = command[-1].removeprefix("id-")
+            return "older\n" if service in self.changed else f"hash-{service}\n"
         if command[:2] == ["docker", "inspect"] and "{{.Config.Image}}" in line:
             service = command[-1].removeprefix("id-")
             name = "POSTGRES_IMAGE" if service == "db" else "APP_IMAGE"
@@ -628,6 +638,52 @@ def test_a_command_that_outlives_a_kill_keeps_the_lock(tmp_path, monkeypatch):
         assert deploy["_run"](["docker", "version"])[0] == 0
     with open(tmp_path / "deploy.lock") as lock, pytest.raises(BlockingIOError):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_the_dump_is_taken_before_anything_is_started(dirs):
+    installed(dirs)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    first_up = next(i for i, line in enumerate(server.lines()) if " up " in line)
+    assert server.index("pg_dump") < first_up
+
+
+def test_an_upgrade_with_the_database_down_stops(dirs, capsys):
+    installed(dirs)
+    server = Server()
+    server.down = {"db"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran(" up ") and not server.ran("pg_dump")
+    errors = capsys.readouterr().err
+    assert "database is not running" in errors and "up --detach --no-deps db" in errors
+
+
+def test_a_first_install_has_nothing_to_dump(dirs):
+    server = Server()
+    server.down = {"db"}
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert not server.ran("pg_dump")
+
+
+def test_a_repeated_first_install_dumps_the_running_database(dirs):
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert server.index("pg_dump") < server.index("--no-deps db")
+
+
+@pytest.mark.parametrize("service", ["db", "redis", "kafka"])
+def test_recreating_a_store_needs_its_own_flag(dirs, capsys, service):
+    installed(dirs)
+    server = Server()
+    server.changed = {service}
+    assert act(dirs, server, "deploy", NEW) != 0
+    # Said after the dump, with nothing touched.
+    assert server.ran("pg_dump") and not server.ran(" up ") and not server.ran(" stop ")
+    errors = capsys.readouterr().err
+    assert f"recreate {service}" in errors and "--recreate-stores" in errors
+    server = Server()
+    server.changed = {service}
+    assert act(dirs, server, "deploy", NEW, "--recreate-stores") == 0
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):
