@@ -118,6 +118,10 @@ unset TOKEN PASSWORD
 | `POST /api/v1/auth/logout` | 204 | JSON `refresh_token`; revokes that login. 204 for unknown tokens too. |
 | `POST /api/v1/auth/logout-all` | 204 | Bearer token; revokes every login. |
 | `POST /api/v1/auth/password` | 204 | Bearer token, JSON `current_password`, `new_password`; revokes every login. 403 wrong password. |
+| `POST /api/v1/auth/password/forgot` | 202 | JSON `email`; same answer for every address. |
+| `POST /api/v1/auth/password/reset` | 204 | JSON `code`, `new_password`; 400 for a bad code. |
+| `POST /api/v1/auth/email/resend` | 202 | JSON `email`; same answer for every address. |
+| `POST /api/v1/auth/email/verify` | 204 | Bearer token, JSON `code`; 400 for a bad code or another account's code. |
 | `DELETE /api/v1/auth/me` | 204 | Bearer token, JSON `password`; deletes the account and its data. 403 wrong password. |
 | `POST /api/v1/items` | 201 | JSON `title`, optional `description` (default `""`). `409 {"detail":"Item limit reached"}` at `ITEM_OWNER_LIMIT`. |
 | `GET /api/v1/items/{item_id}` | 200 | Owner-scoped detail; may use cache. |
@@ -172,6 +176,31 @@ docker compose run --rm api python -m app.admin invite revoke INVITE_ID
 
 `create` prints the code once; only its hash is stored. `--email` and `--days` (1 to 90, default 7) are optional.
 
+### Email verification and password reset
+
+Mail is sent by a separate process, `python -m app.mail.worker`. The API only writes an `email_outbox` row (account and kind); the mailer creates the code while sending and stores its hash. Normal Compose runs no mailer.
+
+- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
+- The user must be signed in to submit a verification code, and the code must be theirs. Otherwise someone could register another person's address and have that person's click verify the account. A password reset needs no sign-in.
+- A verification code lasts 24 hours, a reset code 30 minutes. Each works once, and a newer code of the same kind replaces it. An account gets at most 3 mails an hour.
+- A reset revokes every login, verifies the email and clears the account's password failures. A password change voids outstanding reset codes.
+- `forgot` and `resend` answer before looking the address up. A restart or a burst can drop a request; ask again.
+- A failed send is retried with growing delays, at most 15 minutes apart, until the mail is too old: 24 hours for verification, 1 hour for a reset. A retry carries a new code. A retry is dropped unsent when the account has since asked for the same kind of mail. A password change or reset drops waiting reset mail.
+- Only a permanent (5xx) refusal of the recipient (RCPT) fails at once. It counts towards the hourly limit and is logged as `Mail refused kind=... code=...`. A 5xx at any other step is retried, since the account or sender domain may be at fault. Logs hold the exception class, step and status code, never an address or the server's text. Only mail that is too old is deleted before the 7-day purge.
+- While the server cannot be reached, or refuses TLS, the sign-in or the sender, the mailer pauses 30 seconds between tries.
+- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest code works.
+
+| Mailer setting | Meaning |
+| --- | --- |
+| `SMTP_HOST`, `SMTP_FROM` | Required. |
+| `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither; ASCII only. |
+| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. |
+| `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
+| `MAIL_POLL_SECONDS` | 2. |
+
+The mailer also needs the database settings (`DB_POOL_SIZE` defaults to 2).
+
 ## Configuration and resource bounds
 
 `app/config.py` reads process environment only, with **no implicit dotenv loading**. Compose explicitly supplies its environment. Required application settings are `REDIS_URL`, `JWT_SECRET`, and either `DATABASE_URL` or all of `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`. An explicit `DATABASE_URL` wins and must use `postgresql+asyncpg`. Component-based URL construction safely handles password URL-reserved characters.
@@ -190,6 +219,7 @@ Normal Compose configures database/user `app`, database host `db`, and Redis dat
 | `AUTH_PASSWORD_FAILURE_LIMIT` / `AUTH_PASSWORD_FAILURE_WINDOW_SECONDS` | 10 wrong passwords per account per 900 s, then 429; accepted ranges 1–1,000 and up to 86,400 s. |
 | `AUTH_REGISTRATION_MODE` | `open`, or `invite`. |
 | `AUTH_REFRESH_TOKEN_TTL_SECONDS` | 2,592,000 (30 days); accepted range 1–31,536,000. |
+| `AUTH_EMAIL_VERIFICATION_REQUIRED` | `false`; see above. |
 | `ITEM_OWNER_LIMIT` | 10,000 items per account; accepted range 1–1,000,000. Creates of one account run one after another to count it. |
 | `JWT_ISSUER` / `JWT_AUDIENCE` | `fastapi-crud` / `fastapi-crud-api`. |
 

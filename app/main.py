@@ -28,6 +28,8 @@ from app.config import Settings
 from app.db import create_engine, create_session_factory
 from app.health import router as health_router
 from app.items import router as items_router
+from app.mail.router import REQUEST_SLOTS
+from app.mail.router import router as mail_router
 from app.rag.config import RAGSettings
 from app.rag.router import UPDATE_PATH, UPLOAD_PATH
 from app.rag.router import router as rag_router
@@ -69,6 +71,7 @@ _VALIDATION_LOCATIONS = frozenset(
         "refresh_token",
         "current_password",
         "new_password",
+        "code",
     }
 )
 _VALIDATION_MESSAGES = {
@@ -321,6 +324,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 application.state.redis = redis
                 application.state.item_cache = ItemCache(redis, runtime_settings)
                 application.state.passwords = PasswordService(runtime_settings)
+                application.state.mail_requests = asyncio.Semaphore(REQUEST_SLOTS)
                 await application.state.passwords.initialize()
             except Exception as exc:
                 logger.error("Application startup failure exception=%s", type(exc).__name__)
@@ -355,6 +359,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     for exception_type in (SQLAlchemyError, asyncpg.PostgresError, OSError):
         application.add_exception_handler(exception_type, database_error_handler)
     application.include_router(auth_router)
+    application.include_router(mail_router)
     application.include_router(items_router)
     application.include_router(ai_router)
     application.include_router(rag_router)

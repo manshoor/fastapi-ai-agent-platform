@@ -9,7 +9,7 @@ from app.ai.config import AISettings
 from app.ai.contracts import JobResponse, RewriteRequest
 from app.ai.jobs import poll_job, submit_job
 from app.db import get_session
-from app.security import get_current_user_id, require_user
+from app.security import get_current_user_id, require_user, require_verified
 
 router = APIRouter(prefix="/api/v1", tags=["ai"])
 Owner = Annotated[UUID, Depends(get_current_user_id)]
@@ -45,6 +45,10 @@ async def rewrite_item(
     settings = _settings(request)
     telemetry = request.app.state.telemetry
     telemetry.increment("ai.requests", operation="submit")
+    # Checked here, not in submit_job: the access token carries no account state.
+    if request.app.state.settings.auth_email_verification_required:
+        await require_verified(session, owner_id)
+        await session.rollback()
     with telemetry.span("ai.submit"):
         try:
             result, status_code = await submit_job(
