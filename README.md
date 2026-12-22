@@ -185,13 +185,15 @@ Mail is sent by a separate process, `python -m app.mail.worker`. The API only wr
 - A verification code lasts 24 hours, a reset code 30 minutes. Each works once, and a newer code of the same kind replaces it. An account gets at most 3 mails an hour.
 - A reset revokes every login, verifies the email and clears the account's password failures. A password change voids outstanding reset codes.
 - `forgot` and `resend` answer before looking the address up. A restart or a burst can drop a request; ask again.
-- A failed send is retried up to 5 times with growing delays. A send with an unknown outcome is retried with a new code, so a user may get two mails; only the newest works. Unsent rows are purged after 7 days.
+- A failed send is retried with growing delays, at most 15 minutes apart, until the mail is too old: 24 hours for verification, 1 hour for a reset. A retry carries a new code. A permanent (5xx) refusal of the recipient fails at once. Failed mail is deleted, logged by exception class only, and does not count towards the hourly limit.
+- While the server cannot be reached, or refuses TLS, the sign-in or the sender, the mailer pauses 30 seconds between tries.
+- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest code works.
 
 | Mailer setting | Meaning |
 | --- | --- |
 | `SMTP_HOST`, `SMTP_FROM` | Required. |
 | `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
-| `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither; ASCII only. |
 | `SMTP_TIMEOUT_SECONDS` | 10; at most 30. |
 | `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
 | `MAIL_POLL_SECONDS` | 2. |

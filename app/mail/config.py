@@ -43,4 +43,9 @@ class MailSettings(DatabaseSettings):
     def validate_login(self) -> Self:
         if (self.smtp_username is None) != (self.smtp_password is None):
             raise ValueError("Set both SMTP_USERNAME and SMTP_PASSWORD, or neither")
+        # SMTP sign-in is ASCII only; anything else would fail at every send.
+        if self.smtp_username is not None:
+            password = self.smtp_password.get_secret_value()
+            if not (self.smtp_username.isascii() and password.isascii()):
+                raise ValueError("SMTP_USERNAME and SMTP_PASSWORD must be ASCII")
         return self

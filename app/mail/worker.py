@@ -1,21 +1,24 @@
 """Run with ``python -m app.mail.worker``.
 
-    claim     one due row, SKIP LOCKED -> lease, attempts + 1, commit
+    claim     one due row, SKIP LOCKED -> too old: delete -> lease, attempts + 1, commit
     prepare   lock user -> new code, older ones of that kind voided, commit
     send      SMTP over TLS in a thread, no transaction open
-    settle    fenced by the lease: sent, or back off
+    settle    fenced by the lease: sent, back off, or delete
 
-A send whose outcome is unknown is retried with a new code. After MAX_ATTEMPTS a row is
-left unsent for the operator, and purged with the rest after a week.
+A failure is retried with a delay up to MAX_RETRY until the mail is too old (MAX_AGE);
+a retry carries a new code. A permanent refusal of the recipient fails at once. A mail
+that failed for good is deleted, so it does not count towards the hourly limit. When the
+server itself is unreachable or refuses the sign-in, the whole mailer pauses.
 """
 
 import asyncio
 import logging
-import smtplib
 from dataclasses import dataclass, field
 from datetime import timedelta
+from enum import StrEnum
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -30,10 +33,13 @@ from app.security import lock_user
 # Named explicitly: `python -m` would call this module __main__, outside app.mail.
 logger = logging.getLogger("app.mail.worker")
 SessionFactory = async_sessionmaker[AsyncSession]
-MAX_ATTEMPTS = 5
+# After this age a mail no longer helps: the user has to ask again.
+MAX_AGE = {EmailKind.VERIFY: timedelta(hours=24), EmailKind.RESET: timedelta(hours=1)}
 # Longer than any send: each socket operation is bounded by SMTP_TIMEOUT_SECONDS.
 LEASE = timedelta(minutes=3)
-FIRST_RETRY_SECONDS = 30
+FIRST_RETRY = timedelta(seconds=30)
+MAX_RETRY = timedelta(minutes=15)
+SERVER_PAUSE_SECONDS = 30
 RETENTION = timedelta(days=7)
 PURGE_EVERY_SECONDS = 3600
 PURGE_BATCH = 1000
@@ -53,6 +59,12 @@ MAIL_TEXT = {
 }
 
 
+class Delivery(StrEnum):
+    IDLE = "idle"  # nothing was due
+    HANDLED = "handled"
+    SERVER_DOWN = "server_down"  # pause before the next row
+
+
 @dataclass(frozen=True)
 class Claim:
     row_id: UUID
@@ -68,13 +80,13 @@ class Mail:
     code: str = field(repr=False)
 
 
-async def _claim(session_factory: SessionFactory) -> Claim | None:
+async def _claim(session_factory: SessionFactory) -> Claim | Delivery:
+    """Lease one due row. HANDLED means the row was too old and is gone."""
     async with session_factory() as session:
         row = await session.scalar(
             select(EmailOutbox)
             .where(
                 EmailOutbox.sent_at.is_(None),
-                EmailOutbox.attempts < MAX_ATTEMPTS,
                 EmailOutbox.available_at <= func.clock_timestamp(),
                 or_(
                     EmailOutbox.lease_token.is_(None),
@@ -86,8 +98,13 @@ async def _claim(session_factory: SessionFactory) -> Claim | None:
             .with_for_update(skip_locked=True)
         )
         if row is None:
-            return None
+            return Delivery.IDLE
         now = await session.scalar(select(func.clock_timestamp()))
+        if row.created_at <= now - MAX_AGE[EmailKind(row.kind)]:
+            logger.warning("Mail dropped: too old kind=%s attempts=%d", row.kind, row.attempts)
+            await session.delete(row)
+            await session.commit()
+            return Delivery.HANDLED
         row.lease_token = uuid4()
         row.lease_expires_at = now + LEASE
         row.attempts += 1
@@ -113,11 +130,27 @@ async def _prepare(session_factory: SessionFactory, claim: Claim) -> Mail | None
         return Mail(user.email, code)
 
 
+def _mine(claim: Claim):
+    return (EmailOutbox.id == claim.row_id, EmailOutbox.lease_token == claim.lease)
+
+
+async def _discard(session_factory: SessionFactory, claim: Claim) -> None:
+    async with session_factory() as session:
+        await session.execute(delete(EmailOutbox).where(*_mine(claim)))
+        await session.commit()
+
+
+async def _back_off(session_factory: SessionFactory, claim: Claim) -> None:
+    # The exponent is bounded so a long outage cannot overflow it.
+    delay = min(FIRST_RETRY * 2 ** min(claim.attempt - 1, 10), MAX_RETRY)
+    await _settle(session_factory, claim, available_at=func.clock_timestamp() + delay)
+
+
 async def _settle(session_factory: SessionFactory, claim: Claim, **values) -> None:
     async with session_factory() as session:
         await session.execute(
             update(EmailOutbox)
-            .where(EmailOutbox.id == claim.row_id, EmailOutbox.lease_token == claim.lease)
+            .where(*_mine(claim))
             .values(lease_token=None, lease_expires_at=None, **values)
         )
         await session.commit()
@@ -138,41 +171,55 @@ def _body(settings: MailSettings, kind: EmailKind, code: str) -> str:
     return "\n".join(lines)
 
 
-async def deliver_once(session_factory: SessionFactory, settings: MailSettings) -> bool:
-    """Handle one due row. False when none is due."""
-    claim = await _claim(session_factory)
-    if claim is None:
-        return False
-
+async def _send(session_factory: SessionFactory, settings: MailSettings, claim: Claim) -> None:
+    """Build and send one mail; nothing is sent when it is no longer needed."""
     mail = await _prepare(session_factory, claim)
     if mail is None:
-        await _settle(session_factory, claim, sent_at=func.clock_timestamp())
-        return True
-
+        return
     subject = MAIL_TEXT[claim.kind][0]
     body = _body(settings, claim.kind, mail.code)
     message = smtp.compose(settings, mail.recipient, subject, body)
+    await asyncio.to_thread(smtp.send, settings, message)
+
+
+def _log_failure(error: Exception, claim: Claim) -> None:
+    # Messages quote addresses: log the class name only.
+    reason = str(error) if isinstance(error, smtp.MailError) else type(error).__name__
+    logger.warning("Mail send failed exception=%s attempt=%d", reason, claim.attempt)
+
+
+async def deliver_once(session_factory: SessionFactory, settings: MailSettings) -> Delivery:
+    """Handle one due row."""
+    claim = await _claim(session_factory)
+    if isinstance(claim, Delivery):
+        return claim
+
     try:
-        await asyncio.to_thread(smtp.send, settings, message)
-    except (smtplib.SMTPException, OSError) as error:
-        # SMTP errors quote addresses: log the class only.
-        logger.warning(
-            "Mail send failed exception=%s attempt=%d of %d",
-            type(error).__name__,
-            claim.attempt,
-            MAX_ATTEMPTS,
-        )
-        delay = timedelta(seconds=FIRST_RETRY_SECONDS * 2 ** (claim.attempt - 1))
-        await _settle(session_factory, claim, available_at=func.clock_timestamp() + delay)
-        return True
+        await _send(session_factory, settings, claim)
+    except smtp.RecipientRefused as error:
+        _log_failure(error, claim)
+        await _discard(session_factory, claim)
+        return Delivery.HANDLED
+    except smtp.ServerUnavailable as error:
+        _log_failure(error, claim)
+        await _back_off(session_factory, claim)
+        return Delivery.SERVER_DOWN
+    except Exception as error:
+        # Whatever else one mail does, it must not stop the mailer or hold up the rest.
+        _log_failure(error, claim)
+        await _back_off(session_factory, claim)
+        return Delivery.HANDLED
 
     await _settle(session_factory, claim, sent_at=func.clock_timestamp())
     logger.info("Mail sent kind=%s", claim.kind)
-    return True
+    return Delivery.HANDLED
 
 
 async def purge(session_factory: SessionFactory) -> None:
-    """Drop old mail rows, spent codes and expired refresh tokens, a batch at a time."""
+    """Drop old mail rows, spent codes and expired refresh tokens, a batch at a time.
+
+    It takes no user lock, so it skips rows someone else holds and never waits.
+    """
     old = func.clock_timestamp() - RETENTION
     expired = (
         (EmailOutbox, EmailOutbox.created_at < old),
@@ -182,7 +229,12 @@ async def purge(session_factory: SessionFactory) -> None:
     )
     async with session_factory() as session:
         for model, condition in expired:
-            batch = select(model.id).where(condition).limit(PURGE_BATCH)
+            batch = (
+                select(model.id)
+                .where(condition)
+                .limit(PURGE_BATCH)
+                .with_for_update(skip_locked=True)
+            )
             await session.execute(delete(model).where(model.id.in_(batch)))
         await session.commit()
 
@@ -199,10 +251,26 @@ async def run_mailer(settings: MailSettings) -> None:
             if loop.time() >= next_purge:
                 await purge(session_factory)
                 next_purge = loop.time() + PURGE_EVERY_SECONDS
-            if not await deliver_once(session_factory, settings):
+            outcome = await deliver_once(session_factory, settings)
+            if outcome is Delivery.IDLE:
                 await wait_for_tick(stop, settings.mail_poll_seconds)
+            elif outcome is Delivery.SERVER_DOWN:
+                await wait_for_tick(stop, SERVER_PAUSE_SECONDS)
     finally:
         await engine.dispose()
+
+
+def _settings_problem(error: ValidationError) -> str:
+    """Which settings are wrong. Never their values."""
+    problems = []
+    for entry in error.errors(include_input=False, include_url=False):
+        if not entry["loc"]:
+            # A rule over several settings: its message is ours and holds no value.
+            problems.append(entry["msg"].removeprefix("Value error, "))
+            continue
+        state = "missing" if entry["type"] == "missing" else "invalid"
+        problems.append(f"{str(entry['loc'][0]).upper()} {state}")
+    return "; ".join(problems)
 
 
 def main() -> None:
@@ -213,6 +281,8 @@ def main() -> None:
         asyncio.run(run_mailer(MailSettings()))
     except KeyboardInterrupt:
         pass
+    except ValidationError as error:
+        raise SystemExit(f"Mailer settings: {_settings_problem(error)}") from None
     except Exception as error:
         raise SystemExit(f"Mailer stopped: {type(error).__name__}") from None
 

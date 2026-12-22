@@ -5,6 +5,7 @@ import datetime
 import hashlib
 import ipaddress
 import logging
+import os
 import re
 import smtplib
 import socket
@@ -53,9 +54,13 @@ def outbox(monkeypatch: pytest.MonkeyPatch) -> list:
 
 async def deliver(app: FastAPI, settings: MailSettings | None = None) -> int:
     count = 0
-    while await worker.deliver_once(app.state.session_factory, settings or mail_settings()):
+    while await once(app, settings) is not worker.Delivery.IDLE:
         count += 1
     return count
+
+
+async def once(app: FastAPI, settings: MailSettings | None = None):
+    return await worker.deliver_once(app.state.session_factory, settings or mail_settings())
 
 
 def code_in(message) -> str:
@@ -352,51 +357,136 @@ async def test_login_verified_before_a_reset_issues_nothing(
 # Mailer
 
 
-async def test_a_failed_send_backs_off_and_stops_after_five_attempts(
-    app, account, monkeypatch, caplog
-):
-    owner = await account()
+def failing_with(monkeypatch, error: Exception) -> list:
     attempted: list = []
 
-    def refuse(settings, message) -> None:
+    def fail(settings, message) -> None:
         attempted.append(message)
-        raise smtplib.SMTPRecipientsRefused({owner["email"]: (550, b"no")})
+        raise error
 
-    monkeypatch.setattr(smtp, "send", refuse)
+    monkeypatch.setattr(smtp, "send", fail)
+    return attempted
+
+
+async def outbox_rows(app: FastAPI) -> list:
+    return await query(
+        app,
+        "SELECT sent_at, lease_token, attempts, "
+        "extract(epoch FROM available_at - clock_timestamp()) AS wait FROM email_outbox",
+    )
+
+
+async def make_due(app: FastAPI) -> None:
+    await query(app, "UPDATE email_outbox SET available_at = clock_timestamp()")
+
+
+async def age_outbox(app: FastAPI, interval: str) -> None:
+    await query(
+        app, f"UPDATE email_outbox SET created_at = clock_timestamp() - interval '{interval}'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (smtp.ServerUnavailable("SMTPAuthenticationError"), "SERVER_DOWN"),
+        (smtplib.SMTPRecipientsRefused({"a@example.com": (451, b"later")}), "HANDLED"),
+        (ValueError("cannot build a@example.com"), "HANDLED"),
+    ],
+)
+async def test_a_temporary_failure_is_retried_for_a_day_at_most_15_minutes_apart(
+    app, account, monkeypatch, caplog, error, outcome
+):
+    owner = await account()
+    attempted = failing_with(monkeypatch, error)
+    waits = []
     with caplog.at_level(logging.INFO, logger="app.mail"):
-        for attempt in range(7):
-            await worker.deliver_once(app.state.session_factory, mail_settings())
-            row = (
-                await query(
-                    app,
-                    "SELECT sent_at, lease_token, attempts, "
-                    "available_at > clock_timestamp() AS later FROM email_outbox",
-                )
-            )[0]
+        for _ in range(9):
+            assert await once(app) is worker.Delivery[outcome]
+            (row,) = await outbox_rows(app)
             assert row.sent_at is None and row.lease_token is None
-            # Each real attempt pushes the next one into the future.
-            assert row.later or attempt >= 5
-            await query(app, "UPDATE email_outbox SET available_at = clock_timestamp()")
+            waits.append(round(float(row.wait)))
+            await make_due(app)
 
-    assert len(attempted) == 5 and row.attempts == 5
+    assert len(attempted) == 9
+    assert waits == [30, 60, 120, 240, 480, 900, 900, 900, 900]
     # Only the newest code still works.
     live = await query(app, "SELECT code_hash FROM email_tokens WHERE used_at IS NULL")
     assert [r.code_hash for r in live] == [
         hashlib.sha256(code_in(attempted[-1]).encode()).hexdigest()
     ]
-    assert "SMTPRecipientsRefused" in caplog.text
-    assert owner["email"] not in caplog.text
+    assert type(error).__name__ in caplog.text or "SMTPAuthenticationError" in caplog.text
+    assert owner["email"] not in caplog.text and "a@example.com" not in caplog.text
     assert code_in(attempted[-1]) not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("kind", "young", "old"),
+    [
+        ("verify", "23 hours", "25 hours"),
+        ("reset", "59 minutes", "61 minutes"),
+    ],
+)
+async def test_mail_too_old_to_matter_is_dropped(app, account, outbox, kind, young, old):
+    await account()
+    await query(app, "UPDATE email_outbox SET kind = :kind", kind=kind)
+    await age_outbox(app, young)
+    assert await deliver(app) == 1 and len(outbox) == 1
+
+    await query(app, "UPDATE email_outbox SET sent_at = NULL")
+    await age_outbox(app, old)
+
+    assert await deliver(app) == 1 and len(outbox) == 1
+    assert await outbox_rows(app) == []
+
+
+async def test_a_refused_recipient_fails_at_once_and_frees_the_hourly_share(
+    app, client, account, monkeypatch
+):
+    owner = await account()
+    attempted = failing_with(monkeypatch, smtp.RecipientRefused("SMTPRecipientsRefused"))
+
+    for _ in range(5):
+        await deliver(app)
+        await forgot(client, owner["email"])
+
+    # One verify and five resets, none blocked by the failed ones.
+    assert len(attempted) == 5 and len(await outbox_rows(app)) == 1
+
+
+async def test_one_broken_mail_does_not_block_the_others(app, account, monkeypatch):
+    first, second = await account(), await account()
+    sent: list = []
+
+    def send(settings, message) -> None:
+        if message["To"] == first["email"]:
+            raise UnicodeEncodeError("ascii", "x", 0, 1, "broken")
+        sent.append(message["To"])
+
+    monkeypatch.setattr(smtp, "send", send)
+
+    assert await deliver(app) == 2
+    assert sent == [second["email"]]
+
+
+async def test_purge_skips_rows_another_transaction_holds(app, account):
+    await account()
+    await age_outbox(app, "8 days")
+    async with app.state.session_factory() as holder:
+        await holder.execute(text("SELECT id FROM email_outbox FOR UPDATE"))
+        await asyncio.wait_for(worker.purge(app.state.session_factory), timeout=1)
+        await holder.rollback()
+
+    assert len(await outbox_rows(app)) == 1
 
 
 async def test_two_mailers_send_one_mail_once(app, account, outbox):
     await account()
 
-    results = await asyncio.gather(
-        *(worker.deliver_once(app.state.session_factory, mail_settings()) for _ in range(2))
-    )
+    results = await asyncio.gather(once(app), once(app))
 
-    assert sorted(results) == [False, True] and len(outbox) == 1
+    assert sorted(results) == [worker.Delivery.HANDLED, worker.Delivery.IDLE]
+    assert len(outbox) == 1
 
 
 async def test_a_link_carries_the_code_only_when_a_base_url_is_set(app, account, outbox):
@@ -456,6 +546,36 @@ def test_empty_optional_mail_settings_mean_unset():
     assert loaded.smtp_username is None and loaded.email_link_base_url is None
 
 
+@pytest.mark.parametrize("name", ["SMTP_USERNAME", "SMTP_PASSWORD"])
+def test_non_ascii_sign_in_is_refused_by_name(monkeypatch, name):
+    values = {"SMTP_HOST": "mail.invalid", "SMTP_FROM": "noreply@example.com"}
+    values |= {"SMTP_USERNAME": "user", "SMTP_PASSWORD": "secret", name: "sécret-value"}
+
+    message = start_failure(monkeypatch, values)
+
+    assert "SMTP_USERNAME and SMTP_PASSWORD must be ASCII" in message
+    assert "cret" not in message
+
+
+def test_a_settings_error_names_settings_and_never_values(monkeypatch):
+    values = {"SMTP_FROM": "private-value", "SMTP_PORT": "not-a-port-secret"}
+
+    message = start_failure(monkeypatch, values)
+
+    assert all(name in message for name in ("SMTP_HOST", "SMTP_FROM", "SMTP_PORT"))
+    assert "private-value" not in message and "not-a-port-secret" not in message
+
+
+def start_failure(monkeypatch, values: dict) -> str:
+    for name in [n for n in os.environ if n.startswith("SMTP_")]:
+        monkeypatch.delenv(name)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as stopped:
+        worker.main()
+    return str(stopped.value)
+
+
 def write_certificate(directory) -> tuple[str, str]:
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
@@ -489,7 +609,7 @@ def write_certificate(directory) -> tuple[str, str]:
 
 
 @contextmanager
-def fake_smtp(context: ssl.SSLContext | None, commands: list[str]):
+def fake_smtp(context: ssl.SSLContext | None, commands: list[str], replies: dict | None = None):
     """One SMTP session. With no context it offers no STARTTLS."""
     listener = socket.create_server(("127.0.0.1", 0))
 
@@ -506,7 +626,9 @@ def fake_smtp(context: ssl.SSLContext | None, commands: list[str]):
         while line := stream.readline().decode().rstrip():
             verb = line.split()[0].upper()
             commands.append(f"{verb} tls={encrypted}")
-            if verb == "EHLO":
+            if replies and verb in replies:
+                reply(replies[verb])
+            elif verb == "EHLO":
                 offer = "STARTTLS" if context and not encrypted else "AUTH PLAIN"
                 reply("250-fake")
                 reply(f"250 {offer}")
@@ -553,9 +675,11 @@ def server_context(cert: str, key: str) -> ssl.SSLContext:
     return context
 
 
-def exercise(context: ssl.SSLContext | None, expected: Callable | None) -> list[str]:
+def exercise(
+    context: ssl.SSLContext | None, expected: Callable | None, replies: dict | None = None
+) -> list[str]:
     commands: list[str] = []
-    with fake_smtp(context, commands) as port:
+    with fake_smtp(context, commands, replies) as port:
         if expected is None:
             send_to(port)
         else:
@@ -577,8 +701,27 @@ def test_smtp_logs_in_and_sends_only_inside_tls(tmp_path, monkeypatch):
 def test_smtp_sends_nothing_without_starttls_or_a_trusted_certificate(tmp_path):
     cert, key = write_certificate(tmp_path)
 
-    plain = exercise(None, smtplib.SMTPNotSupportedError)
-    untrusted = exercise(server_context(cert, key), ssl.SSLCertVerificationError)
+    plain = exercise(None, smtp.ServerUnavailable)
+    untrusted = exercise(server_context(cert, key), smtp.ServerUnavailable)
 
     for commands in (plain, untrusted):
         assert not any(c.startswith(("AUTH", "MAIL", "DATA")) for c in commands)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [
+        ({"RCPT": "550 no such user"}, smtp.RecipientRefused),
+        ({"DATA": "554 rejected"}, smtp.RecipientRefused),
+        ({"RCPT": "451 later"}, smtplib.SMTPRecipientsRefused),
+        ({"DATA": "451 later"}, smtplib.SMTPDataError),
+        ({"AUTH": "535 bad password"}, smtp.ServerUnavailable),
+        ({"MAIL": "550 sender refused"}, smtp.ServerUnavailable),
+        ({"QUIT": "500 odd"}, None),
+    ],
+)
+def test_the_driver_tells_refusals_from_outages(tmp_path, monkeypatch, replies, expected):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+
+    exercise(server_context(cert, key), expected, replies)
