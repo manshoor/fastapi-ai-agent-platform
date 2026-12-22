@@ -1,0 +1,199 @@
+"""Server setup and certificate scripts. No containers or network."""
+
+import ast
+import os
+import stat
+import subprocess
+from pathlib import Path
+from runpy import run_path
+
+import pytest
+
+from app.ai.config import AISettings
+from app.config import Settings
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+# Scripts that run on the server, where Python is the system's: 3.12 on Ubuntu 24.04.
+SERVER_SCRIPTS = ("init_prod_env.py", "prod_certs.py")
+
+init = run_path(str(SCRIPTS / "init_prod_env.py"))
+certs = run_path(str(SCRIPTS / "prod_certs.py"))
+
+DOMAIN = "api.example.test"
+
+
+def initialize(tmp_path: Path, domain: str = DOMAIN) -> tuple[Path, Path]:
+    config, state = tmp_path / "config", tmp_path / "state"
+    init["initialize"](config, state, domain)
+    return config, state
+
+
+def values(path: Path) -> dict[str, str]:
+    lines = path.read_text().splitlines()
+    return dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(path.lstat().st_mode)
+
+
+@pytest.mark.parametrize("name", SERVER_SCRIPTS)
+def test_server_scripts_parse_on_the_server_python(name):
+    ast.parse((SCRIPTS / name).read_text(), feature_version=(3, 12))
+
+
+def test_secrets_are_private_and_accepted_by_the_app(tmp_path, monkeypatch):
+    # A set DATABASE_URL would replace the generated password under test.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config, _ = initialize(tmp_path)
+    assert mode(config) == 0o700
+    for name in ("prod.env", "openai.env", "mail.env"):
+        assert mode(config / name) == 0o600, name
+    env = values(config / "prod.env")
+    assert env["DOMAIN"] == DOMAIN
+    assert env["PROD_CONFIG_DIR"] == str(config)
+    settings = dict(
+        db_host="db",
+        db_port=5432,
+        db_name="app",
+        db_user="app",
+        db_password=env["POSTGRES_PASSWORD"],
+    )
+    Settings(redis_url="redis://redis:6379/0", jwt_secret=env["JWT_SECRET"], **settings)
+    AISettings(**settings)
+    # The user types these on the server.
+    assert values(config / "openai.env") == {}
+    assert values(config / "mail.env") == {}
+
+
+def test_a_second_run_changes_nothing(tmp_path):
+    config, state = initialize(tmp_path)
+    (config / "openai.env").write_text("OPENAI_API_KEY=typed-by-the-user\n")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    initialize(tmp_path, "other.example.test")
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
+    _, state = initialize(tmp_path)
+    assert (state / "edge" / "server_name.conf").read_text() == f"server_name {DOMAIN};\n"
+    assert mode(state / "tls" / "privkey.pem") == 0o600
+    subprocess.run(
+        ["openssl", "x509", "-noout", "-checkend", "3600", "-in", state / "tls" / "fullchain.pem"],
+        check=True,
+        capture_output=True,
+    )
+    # nginx's unprivileged worker reads the challenge folder.
+    assert mode(state / "acme") == 0o755
+    assert mode(state / "letsencrypt") == 0o700
+
+
+@pytest.mark.parametrize(
+    "domain",
+    ["", "localhost", "a.test; return 200", "a test.com", "-a.test", "a..test", "a.test\n"],
+)
+def test_a_bad_domain_creates_nothing(tmp_path, domain):
+    with pytest.raises(ValueError):
+        initialize(tmp_path, domain)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_open_config_folder_is_refused(tmp_path):
+    (tmp_path / "config").mkdir(mode=0o755)
+    os.chmod(tmp_path / "config", 0o755)
+    with pytest.raises(ValueError):
+        initialize(tmp_path)
+    assert list((tmp_path / "config").iterdir()) == []
+
+
+def test_a_linked_config_folder_is_refused(tmp_path):
+    (tmp_path / "elsewhere").mkdir(mode=0o700)
+    (tmp_path / "config").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError):
+        initialize(tmp_path)
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+class Recorder:
+    def __init__(self, failing: str | None = None) -> None:
+        self.commands: list[list[str]] = []
+        self.failing = failing
+
+    def __call__(self, command: list[str]) -> int:
+        self.commands.append(command)
+        return int(self.failing is not None and self.failing in command)
+
+
+def run(tmp_path: Path, *arguments: str, failing: str | None = None) -> tuple[int, list]:
+    config = tmp_path / "config"
+    if not config.exists():
+        initialize(tmp_path)
+    recorder = Recorder(failing)
+    code = certs["main"](["--config-dir", str(config), *arguments], recorder)
+    return code, recorder.commands
+
+
+def test_check_is_a_dry_run(tmp_path):
+    code, commands = run(tmp_path, "check", "--agree-tos")
+    assert code == 0
+    (start, request) = commands
+    assert start[-5:] == ["up", "--wait", "--detach", "--no-deps", "edge"]
+    assert "--dry-run" in request
+    assert request[request.index("-d") + 1] == DOMAIN
+
+
+def test_issue_needs_the_operator_to_accept_the_terms(tmp_path):
+    with pytest.raises(SystemExit):
+        run(tmp_path, "issue")
+
+
+def test_issue_installs_the_certificate_and_reloads_after_a_check(tmp_path):
+    code, commands = run(tmp_path, "issue", "--agree-tos", "--email", "me@example.test")
+    assert code == 0
+    start, request, install, test, reload = commands
+    assert "--agree-tos" in request
+    # certbot ignores a failing hook, so installing is its own step with its own exit code.
+    assert "--deploy-hook" not in request
+    assert install[-2:] == ["certbot", "/hooks/install-cert.sh"]
+    assert "RENEWED_LINEAGE=/etc/letsencrypt/live/edge" in install
+    assert request[request.index("--email") + 1] == "me@example.test"
+    assert test[-3:] == ["edge", "nginx", "-t"]
+    assert reload[-4:] == ["edge", "nginx", "-s", "reload"]
+
+
+@pytest.mark.parametrize(
+    ("failing", "steps"), [("certbot", 2), ("/hooks/install-cert.sh", 3), ("-t", 4)]
+)
+def test_a_failed_step_stops_before_the_reload(tmp_path, failing, steps):
+    code, commands = run(tmp_path, "renew", failing=failing)
+    assert code != 0
+    assert len(commands) == steps
+    assert not any("reload" in command for command in commands)
+
+
+def test_compose_reads_the_release_file_once_it_exists(tmp_path):
+    _, state = initialize(tmp_path)
+    _, commands = run(tmp_path, "renew")
+    assert str(state / "release.env") not in commands[0]
+    (state / "release.env").write_text("APP_IMAGE=x\n")
+    _, commands = run(tmp_path, "renew")
+    assert str(state / "release.env") in commands[0]
+
+
+def test_certbot_hook_replaces_both_files(tmp_path):
+    lineage, target = tmp_path / "lineage", tmp_path / "tls"
+    lineage.mkdir()
+    target.mkdir()
+    for name in ("fullchain.pem", "privkey.pem"):
+        (lineage / name).write_text(f"new {name}")
+        (target / name).write_text("old")
+    subprocess.run(
+        ["sh", ROOT / "docker" / "edge" / "install-cert.sh"],
+        check=True,
+        env={**os.environ, "RENEWED_LINEAGE": str(lineage), "TLS_DIR": str(target)},
+    )
+    assert (target / "fullchain.pem").read_text() == "new fullchain.pem"
+    assert (target / "privkey.pem").read_text() == "new privkey.pem"
+    assert mode(target / "privkey.pem") == 0o600
+    assert sorted(path.name for path in target.iterdir()) == ["fullchain.pem", "privkey.pem"]
