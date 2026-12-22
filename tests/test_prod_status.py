@@ -222,6 +222,24 @@ def test_a_held_lock_skips_docker_and_clears_nothing(host, capsys):
     assert "skipped" in capsys.readouterr().out
 
 
+def test_a_lock_held_for_over_an_hour_alerts_and_does_not_ping(host, monkeypatch):
+    """A step that hangs with the edge stopped is otherwise silent."""
+    import fcntl
+
+    sent = Sent()
+    with open(host[1] / "deploy.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert act(host, Server(), sent) == 0 and sent.pings == 1
+        monkeypatch.setattr("time.time", lambda: NOW + 3601)
+        assert act(host, Server(), sent) != 0
+    assert sent.pings == 1 and "lock:" in sent[-1][2]
+    # Free again: it clears, and a new hold starts from nothing.
+    assert act(host, Server(), sent) == 0 and "cleared: lock" in sent[-1][2]
+    with open(host[1] / "deploy.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert act(host, Server(), sent) == 0
+
+
 def test_nothing_deployed_is_a_problem_not_a_crash(host, capsys):
     (host[1] / "release.env").unlink()
     assert act(host, Server(), Sent(), "--print") == 1

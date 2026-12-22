@@ -47,6 +47,8 @@ BACKUP_HOURS = 26
 RESTORE_TEST_DAYS = 8
 MIN_FREE_BYTES = 10 * 1024**3
 REPEAT_SECONDS = 86400
+# Longer than any deploy or restore should hold the lock.
+LOCK_SECONDS = 3600
 # Problems only these Docker checks can see: kept as they were while the checks are skipped.
 DOCKER_KEYS = ("app", "container-", "mail-", "rewrite", "events-")
 
@@ -223,6 +225,19 @@ def _report(config: Path, state: Path, domain: str, problems: dict, now: float, 
     return True
 
 
+def _long_held(state: Path, held: bool, now: float) -> dict[str, str]:
+    """Timed from the first run that found it held: a hung step raises nothing else."""
+    since = state / "lock.since"
+    if not held:
+        since.unlink(missing_ok=True)
+        return {}
+    if not since.exists():
+        since.write_text(f"{now}\n")
+    if now - float(since.read_text()) <= LOCK_SECONDS:
+        return {}
+    return {"lock": "deploy.lock is held for over an hour: a deploy or restore is stuck"}
+
+
 def check(config: Path, run, site, project: str, now: float) -> tuple[dict[str, str], bool]:
     """The problems, and whether the Docker checks were skipped."""
     env = deploy["_read_env"](config / "prod.env")
@@ -230,6 +245,7 @@ def check(config: Path, run, site, project: str, now: float) -> tuple[dict[str, 
     skipped = _lock_held(state)
     problems = {}
     steps = [("host", lambda: _host_checks(state, run, now))]
+    steps += [("lock", lambda: _long_held(state, skipped, now))]
     if not skipped:
         steps += [("docker", lambda: _docker_checks(config, run, project))]
         steps += [("site", lambda: site(domain))]

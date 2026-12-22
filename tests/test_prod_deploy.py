@@ -1036,6 +1036,12 @@ def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
         ["compose", "run", "--rm", "--no-deps", "migrate"],
         ["compose", "exec", "-T", "db", "pg_dump", "-U", "app"],
         ["compose", "stop", "edge"],
+        ["compose", "run", "--rm", "--no-deps", "release-check"],
+        ["compose", "run", "--rm", "--no-deps", "topic-init"],
+        ["compose", "run", "--rm", "--no-deps", "mailer", "python", "-c", "x"],
+        ["compose", "exec", "-T", "api", "python", "-c", "x"],
+        ["compose", "exec", "-T", "db", "psql", "-c", "x"],
+        ["compose", "--profile", "ops", "run", "--rm", "--no-deps", "certbot", "renew"],
     ],
 )
 def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
@@ -1332,3 +1338,13 @@ def test_a_one_off_container_is_not_the_service(dirs, command):
     server.oneoffs = {"api", "mailer", "db"}
     assert act(dirs, server, *command) == 0
     assert not server.ran("run-api sha256") and release(dirs[1])["APP_COMMIT"] == command[1]
+
+
+def test_a_dump_and_a_load_get_more_time_than_other_commands_in_a_container():
+
+    def limit(*words):
+        return int(deploy["_limited"](["docker", "compose", *words])[4])
+
+    assert limit("exec", "-T", "db", "pg_dump") >= 3600
+    assert limit("exec", "-T", "db", "bash", "-c", "load", "bash") >= 7200
+    assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900

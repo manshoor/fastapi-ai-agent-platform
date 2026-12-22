@@ -433,3 +433,15 @@ def test_an_install_whose_step_fails_keeps_the_old_one(tmp_path, tool):
     before = files(target)
     assert install(lineage, target, shim) != 0
     assert files(target) == before
+
+
+def test_a_certificate_command_ends_by_itself(tmp_path, monkeypatch):
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\nexec sleep 30\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    for name in certs["deploy"]["TIME_LIMITS"]:
+        monkeypatch.setitem(certs["deploy"]["TIME_LIMITS"], name, 1)
+    for words in (["run", "certbot", "renew"], ["exec", "-T", "edge", "nginx", "-t"]):
+        assert certs["_run"](["docker", "compose", *words]) != 0
