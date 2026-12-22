@@ -57,6 +57,10 @@ APP_SERVICES = ("api", "worker", "dispatcher", "mailer")
 # They hold state or connections: recreating one is asked for by name.
 STORES = ("db", "redis", "kafka")
 COMMIT = re.compile(r"[0-9a-f]{40}")
+# Read from main: a rollback runs an older script, whose own value may be older.
+FLOOR_LINE = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
+# What the services of a release need from its commit, to be started again later.
+RELEASE_FILES = ("compose.prod.yaml", "docker/edge/nginx.prod.conf", "docker/edge/install-cert.sh")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
@@ -70,6 +74,7 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _HELD: list[int] = []
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
+PUBLIC_FILE = 0o644
 # All of the caller's environment that a Docker command gets.
 DOCKER_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
@@ -220,11 +225,10 @@ def _stop_signals(stop: _Stop) -> Iterator[None]:
 
 
 class _Deployer:
-    def __init__(
-        self, config: Path, run: _Runner, fetch: _Fetcher, first_release: str, project: str
-    ) -> None:
-        self.run, self.fetch, self.first_release = run, fetch, first_release
+    def __init__(self, config: Path, run: _Runner, fetch: _Fetcher, project: str) -> None:
+        self.run, self.fetch = run, fetch
         self.config, self.project = config, project
+        self.stack = STACK
         try:
             env = _read_env(config / "prod.env")
             self.domain, self.state = env["DOMAIN"], Path(env["PROD_STATE_DIR"])
@@ -248,7 +252,7 @@ class _Deployer:
     def _command(self, release: Path, *arguments: str) -> list[str]:
         command = ["docker", "compose", "--project-name", self.project]
         command += ["--env-file", str(self.config / "prod.env"), "--env-file", str(release)]
-        return [*command, "-f", str(STACK), *arguments]
+        return [*command, "-f", str(self.stack), *arguments]
 
     def _compose(self, release: Path, *arguments: str) -> str:
         return self._ok(self._command(release, *arguments))
@@ -321,12 +325,13 @@ class _Deployer:
             )
 
     def _check_commit(self, commit: str) -> None:
-        if not self.first_release:
-            raise DeployError("no first release is set in this script, so nothing may run yet")
         self._ok(["git", "fetch", "--quiet", "origin", "main"])
+        found = FLOOR_LINE.search(self._ok(["git", "show", "origin/main:scripts/prod_deploy.py"]))
+        if not found or not found[1]:
+            raise DeployError("no first release is set on main, so nothing may run yet")
         if not self._is_ancestor(commit, "origin/main"):
             raise DeployError("the commit is not on main")
-        if not self._is_ancestor(self.first_release, commit):
+        if not self._is_ancestor(found[1], commit):
             raise DeployError("the commit is older than the first release allowed to run")
 
     def _check_checkout(self, commit: str) -> None:
@@ -445,8 +450,21 @@ class _Deployer:
             return f"could not stop the site ({error}): stop it by hand now"
         return "the site is offline"
 
+    def _files_of(self, commit: str) -> Path:
+        """This release's Compose and edge files, kept in the state folder."""
+        folder = self.state / "releases" / commit
+        for name in RELEASE_FILES:
+            content = self._ok(["git", "show", f"{commit}:{name}"])
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(content)
+            (folder / name).chmod(PUBLIC_FILE)
+        return folder / STACK.name
+
     def _switch(self) -> None:
         """Serve the candidate; on failure go back to what release.env records."""
+        # Fetched before anything is stopped: a failure here must change nothing.
+        running = _read_release(self.current)
+        previous = self._files_of(running.app.commit) if running else STACK
         self.switching = True
         try:
             self._serve(self.candidate)
@@ -456,8 +474,10 @@ class _Deployer:
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Nothing to go back to: {outcome}") from None
             try:
+                self.stack = previous
                 self._serve(self.current)
             except DeployError as again:
+                self.stack = STACK
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
             raise DeployError(f"{error}. The previous app is running again") from None
@@ -547,7 +567,6 @@ def main(
     argv: list[str],
     run: _Runner = _run,
     fetch: _Fetcher = _fetch,
-    first_release: str = FIRST_RELEASE,
     project: str = PROJECT,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
@@ -567,7 +586,7 @@ def main(
     try:
         if not COMMIT.fullmatch(args.commit):
             raise DeployError("give the full 40-character commit")
-        deployer = _Deployer(args.config_dir, run, fetch, first_release, project)
+        deployer = _Deployer(args.config_dir, run, fetch, project)
         with _one_at_a_time(deployer.state), _stop_signals(deployer.stop):
             if args.action == "deploy":
                 deployer.deploy(args.commit, args)

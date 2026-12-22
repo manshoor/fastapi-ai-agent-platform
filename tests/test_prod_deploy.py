@@ -48,6 +48,7 @@ class Server:
 
     def __init__(self, head: str = NEW, failing: str | None = None) -> None:
         self.head = head
+        self.floor = FLOOR
         self.failing = [failing] if isinstance(failing, str) else list(failing or [])
         self.dirty = ""
         self.compose_version = "2.40.0"
@@ -92,6 +93,10 @@ class Server:
             return self.head + "\n"
         if command[:2] == ["git", "status"]:
             return self.dirty
+        if command[:2] == ["git", "show"]:
+            if command[2] == "origin/main:scripts/prod_deploy.py":
+                return f'X = 1\nFIRST_RELEASE = "{self.floor}"\n'
+            return f"# {command[2]}\n"
         if "imagetools" in command:
             image, commit = command[4].rsplit(":sha-", 1)
             return digest(image, commit) + "\n"
@@ -167,9 +172,8 @@ def release(state: Path) -> dict[str, str]:
 
 def act(dirs, server: Server, *arguments: str, floor: str = FLOOR) -> int:
     config, _ = dirs
-    return deploy["main"](
-        ["--config-dir", str(config), *arguments], server, server.fetch, first_release=floor
-    )
+    server.floor = floor
+    return deploy["main"](["--config-dir", str(config), *arguments], server, server.fetch)
 
 
 def installed(dirs, commit: str = OLD) -> None:
@@ -185,6 +189,9 @@ def test_no_release_floor_refuses_every_deploy(dirs, capsys):
 
 def test_the_shipped_script_has_a_floor_or_refuses():
     assert deploy["FIRST_RELEASE"] == "" or len(deploy["FIRST_RELEASE"]) == 40
+    # The line that is read from main's copy.
+    source = (SCRIPTS / "prod_deploy.py").read_text()
+    assert deploy["FLOOR_LINE"].search(source)[1] == deploy["FIRST_RELEASE"]
 
 
 @pytest.mark.parametrize("command", ["deploy", "rollback"])
@@ -408,6 +415,27 @@ def test_rollback_needs_a_clean_checkout_of_its_commit(dirs, head, dirty):
     server.dirty = dirty
     assert act(dirs, server, "rollback", OLD) != 0
     assert not server.ran("imagetools") and not server.ran(" stop ")
+
+
+def stacks_used(server: Server, needle: str) -> list[str]:
+    commands = [c for c in server.commands if needle in " ".join(c)]
+    return [c[c.index("-f") + 1] for c in commands]
+
+
+@pytest.mark.parametrize("action, target, running", [("rollback", OLD, NEW), ("deploy", NEW, OLD)])
+def test_the_way_back_uses_the_files_of_the_release_it_restores(dirs, action, target, running):
+    """Not the checkout's: an older Compose file would drop a newer protection."""
+    installed(dirs, running)
+    server = Server(head=target, failing="prod_smoke.py")
+    assert act(dirs, server, action, target) != 0
+    checkout = str(deploy["STACK"])
+    first, back = stacks_used(server, "--no-deps api worker")
+    assert first == checkout
+    saved = dirs[1] / "releases" / running
+    assert back == str(saved / "compose.prod.yaml")
+    assert (saved / "compose.prod.yaml").read_text() == f"# {running}:compose.prod.yaml\n"
+    conf = saved / "docker" / "edge" / "nginx.prod.conf"
+    assert conf.read_text() == f"# {running}:docker/edge/nginx.prod.conf\n"
 
 
 def test_a_failed_rollback_returns_to_the_newer_app(dirs):
