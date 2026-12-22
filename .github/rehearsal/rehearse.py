@@ -1,6 +1,6 @@
 """Rehearse the production stack on a throwaway GitHub runner.
 
-    sudo -H /usr/bin/python3 .github/rehearsal/rehearse.py release|data
+    sudo -H /usr/bin/python3 .github/rehearsal/rehearse.py release|data|faults
 
 The server scripts run as on a server: /etc/fastapi, /var/lib/fastapi, ports 80 and 443,
 real Docker, git and Compose, images pulled by digest. See SUMMARY for what is faked.
@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import redirect_stderr
 from pathlib import Path
 from runpy import run_path
@@ -245,7 +246,7 @@ def new_invite() -> str:
 def server_script(folder: Path, name: str, *arguments: str) -> tuple[int, str]:
     """One of the other server scripts, from `folder`: its own main, with the same fake."""
     script = run_path(str(folder / "scripts" / name))
-    real = script["backup"]["_run"] if "backup" in script else script["_run"]
+    real = script.get("_run") or script["backup"]["_run"]
     parts = {"run": reh_host.faked_run(real, Signature.ACCEPTED)}
     if name == "prod_restore.py":
         parts |= {"fetch": reh_host.fake_fetch, "project": PROJECT}
@@ -431,7 +432,83 @@ def data(releases: reh_host.Releases) -> None:
     print(f"Rows compared in {len(before)} tables")
 
 
-SCENARIOS = {"release": release, "data": data}
+OPERATOR = "ops@example.com"
+APP = ("edge", "api", "dispatcher", "worker", "mailer")
+DOWN_MAIL_SECONDS = 15
+
+
+def stop_and_start(account: reh_flow.Account) -> None:
+    """Each dependency stops and comes back; nothing is lost."""
+    step("PostgreSQL stops and starts")
+    sh(*compose(), "stop", "db")
+    reh_flow.call("GET", "/health/ready", 503)
+    sh(*compose(), "start", "db")
+    reh_flow.wait_until_ready()
+    reh_flow.check_data(account)
+
+    step("Redis stops and starts")
+    sh(*compose(), "stop", "redis")
+    if reh_flow.call("GET", "/health/ready", 200)["status"] != "degraded":
+        raise RehearsalError("without Redis the site does not say it is degraded")
+    reh_flow.check_data(account)
+    sh(*compose(), "start", "redis")
+    reh_flow.wait_until_ready()
+
+    step("Kafka stops; a rewrite accepted meanwhile finishes after it starts")
+    token = reh_flow.login(account)
+    sh(*compose(), "stop", "kafka")
+    waiting = reh_flow.submit_rewrite(token, account.item)
+    sh(*compose(), "start", "kafka")
+    reh_flow.finish_rewrite(token, waiting)
+
+    step("the mail server stops; mail asked for meanwhile arrives after it starts")
+    sh(*compose(), "stop", "mail")
+    body = {"email": account.email}
+    reh_flow.call("POST", "/api/v1/auth/password/forgot", 202, body=body)
+    time.sleep(DOWN_MAIL_SECONDS)
+    sh(*compose(), "start", "mail")
+    reh_flow.read_code(account.email, reh_flow.RESET_MAIL)
+
+
+def check_alerts() -> None:
+    """A stopped container reaches the operator by mail, and so does its return."""
+    with (CONFIG_DIR / "status.env").open("a") as file:
+        file.write(f"ALERT_TO={OPERATOR}\n")
+    current = STATE_DIR / "current"
+
+    sh(*compose(), "stop", "worker")
+    code, _ = server_script(current, "prod_status.py")
+    if not code:
+        raise RehearsalError("the status check saw no problem with a stopped worker")
+    reh_flow.wait_for_mail(OPERATOR, "container-worker:")
+
+    sh(*compose(), "start", "worker")
+    sh(*compose(), "up", "--detach", "--wait", "--no-deps", "worker")
+    server_script(current, "prod_status.py")
+    reh_flow.wait_for_mail(OPERATOR, "cleared: container-worker")
+
+
+def faults(releases: reh_host.Releases) -> None:
+    """Dependencies stop and start, data survives `down` and `up`, and alerts arrive."""
+    step("fresh install and data")
+    must_deploy(releases, "first")
+    account = reh_flow.journey(new_invite())
+    stop_and_start(account)
+
+    step("down and up keep the data")
+    sh(*compose(), "down")
+    up = ["up", "--detach", "--wait", "--wait-timeout", "600"]
+    sh(*compose(), *up, *APP, "simulator", "mail")
+    reh_flow.wait_until_ready()
+    token = reh_flow.login(account)
+    reh_flow.check_data(account)
+    reh_flow.finish_rewrite(token, reh_flow.submit_rewrite(token, account.item))
+
+    step("a status alert reaches the operator")
+    check_alerts()
+
+
+SCENARIOS = {"release": release, "data": data, "faults": faults}
 
 
 def show_logs() -> None:

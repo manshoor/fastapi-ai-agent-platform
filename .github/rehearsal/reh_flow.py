@@ -70,17 +70,36 @@ def _mailpit(path: str) -> dict:
         return json.loads(response.read())
 
 
-def read_code(address: str, phrase: str) -> str:
-    """The code of the newest mail to this address that says `phrase`."""
+def wait_for_mail(address: str, phrase: str) -> str:
+    """The text of the newest mail to this address that says `phrase`."""
     query = urllib.parse.urlencode({"query": f"to:{address}"})
     deadline = time.monotonic() + DEADLINE_SECONDS
     while time.monotonic() < deadline:
         for message in _mailpit(f"/search?{query}")["messages"]:
             text = _mailpit(f"/message/{message['ID']}")["Text"]
-            if phrase in text and (found := re.search(r"Code: (\S+)", text)):
-                return secret(found[1])
+            if phrase in text:
+                return text
         time.sleep(1)
     raise RehearsalError(f"no mail arrived that says: {phrase}")
+
+
+def read_code(address: str, phrase: str) -> str:
+    found = re.search(r"Code: (\S+)", wait_for_mail(address, phrase))
+    if not found:
+        raise RehearsalError(f"the mail that says `{phrase}` holds no code")
+    return secret(found[1])
+
+
+def wait_until_ready() -> None:
+    """The API answers with its database and cache."""
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    status, content = 0, b""
+    while time.monotonic() < deadline:
+        status, content = _send(urllib.request.Request(f"https://{DOMAIN}/health/ready"))
+        if status == OK and json.loads(content)["status"] == "ok":
+            return
+        time.sleep(1)
+    raise RehearsalError(f"the site did not recover: {status}")
 
 
 def login(account: Account) -> str:
@@ -88,18 +107,22 @@ def login(account: Account) -> str:
     return secret(call("POST", "/api/v1/auth/login", OK, form=form)["access_token"])
 
 
-def _rewrite(token: str, item: str) -> None:
-    accepted = call(
+def submit_rewrite(token: str, item: str) -> str:
+    """Where to ask for the result."""
+    return call(
         "POST",
         f"/api/v1/items/{item}/ai/rewrite",
         ACCEPTED,
         token=token,
         headers={"Idempotency-Key": uuid4().hex},
         body={"instruction": "Make the wording clearer without adding facts."},
-    )
+    )["status_url"]
+
+
+def finish_rewrite(token: str, status_url: str) -> None:
     deadline = time.monotonic() + DEADLINE_SECONDS
     while time.monotonic() < deadline:
-        job = call("GET", accepted["status_url"], OK, token=token)
+        job = call("GET", status_url, OK, token=token)
         if job["status"] == "succeeded":
             return
         if job["status"] in ("failed", "needs_reconciliation"):
@@ -126,7 +149,7 @@ def journey(invite: str) -> Account:
     call("PATCH", path, OK, token=token, body={"title": account.title})
     spare = call("POST", "/api/v1/items", CREATED, token=token, body=content)["id"]
     call("DELETE", f"/api/v1/items/{spare}", NO_CONTENT, token=token)
-    _rewrite(token, account.item)
+    finish_rewrite(token, submit_rewrite(token, account.item))
 
     call("POST", "/api/v1/auth/password/forgot", ACCEPTED, body={"email": email})
     account.password = secret(uuid4().hex)
