@@ -5,13 +5,14 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Awaitable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from aiokafka import AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError, ProducerClosed
 from pydantic import ValidationError
 from sqlalchemy import func, or_, select, update
@@ -24,6 +25,7 @@ from app.telemetry import Telemetry
 
 KAFKA_IO_TIMEOUT = 10
 KAFKA_CLOSE_TIMEOUT = 5
+CONSUMER_CLOSE_TIMEOUT = 10
 MAX_EVENT_BYTES = 4096
 
 
@@ -126,7 +128,30 @@ async def create_producer(settings: AISettings) -> AIOKafkaProducer:
     return producer
 
 
+class KafkaCloseError(RuntimeError):
+    """A producer or consumer failed to shut down. Unsent events stay in the outbox."""
+
+
+# With the broker down, aiokafka's stop() can raise the cancellation of one of its own
+# tasks. That is a failed close; only a cancellation of this task may stop the process.
+async def _contain_cancellation(closing: Awaitable[None]) -> None:
+    try:
+        await closing
+    except asyncio.CancelledError as error:
+        if asyncio.current_task().cancelling():
+            raise
+        raise KafkaCloseError from error
+
+
 async def close_producer(producer: AIOKafkaProducer) -> None:
+    await _contain_cancellation(_close_producer(producer))
+
+
+async def close_consumer(consumer: AIOKafkaConsumer) -> None:
+    await _contain_cancellation(asyncio.wait_for(consumer.stop(), CONSUMER_CLOSE_TIMEOUT))
+
+
+async def _close_producer(producer: AIOKafkaProducer) -> None:
     """Idempotent Kafka delivery retries must never turn shutdown into an infinite flush."""
     try:
         async with asyncio.timeout(KAFKA_CLOSE_TIMEOUT):

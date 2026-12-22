@@ -5,7 +5,7 @@ import logging
 import signal
 
 from app.ai.config import AISettings
-from app.ai.failures import Stage, log_failure
+from app.ai.failures import Stage, close_after, log_failure
 from app.ai.kafka import close_producer, create_producer, dispatch_once
 from app.ai.processing import maintain_jobs, prune_usage, recover_jobs
 from app.assistant.memory import purge_tick
@@ -41,6 +41,7 @@ async def run_dispatcher(settings: AISettings | None = None) -> None:
     # RAG settings add only rag_* fields; the database and Kafka values are shared.
     rag_settings = RAGSettings(**settings.model_dump())
     stage = Stage.STARTUP
+    failure = None
     try:
         producer = await create_producer(settings)
         while not stop.is_set():
@@ -94,12 +95,13 @@ async def run_dispatcher(settings: AISettings | None = None) -> None:
             )
             await wait_for_tick(stop, settings.ai_poll_seconds)
     except Exception as error:
+        failure = error
         log_failure(stage, error)
         raise
     finally:
         try:
             if producer is not None:
-                await close_producer(producer)
+                await close_after(failure, close_producer(producer))
         finally:
             await engine.dispose()
             await asyncio.to_thread(telemetry.shutdown)
