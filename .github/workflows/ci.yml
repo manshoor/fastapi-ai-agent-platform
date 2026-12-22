@@ -191,7 +191,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [release]
+        scenario: [release, data]
         arch: [amd64]
     env:
       SCENARIO: ${{ matrix.scenario }}

@@ -9,7 +9,7 @@ _SETTINGS = (
     "services.certbot.environment.REQUESTS_CA_BUNDLE",
 )
 # Volume lists it may only add to, and only below this folder in the container.
-_VOLUMES = ("services.mailer.volumes", "services.certbot.volumes")
+_VOLUMES = tuple(f"services.{name}.volumes" for name in ("mailer", "certbot", "restic"))
 _MOUNTED = "/rehearsal/"
 _MISSING = object()
 

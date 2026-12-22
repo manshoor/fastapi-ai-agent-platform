@@ -1,6 +1,6 @@
 """Rehearse the production stack on a throwaway GitHub runner.
 
-    sudo -H /usr/bin/python3 .github/rehearsal/rehearse.py release
+    sudo -H /usr/bin/python3 .github/rehearsal/rehearse.py release|data
 
 The server scripts run as on a server: /etc/fastapi, /var/lib/fastapi, ports 80 and 443,
 real Docker, git and Compose, images pulled by digest. See SUMMARY for what is faked.
@@ -134,7 +134,7 @@ def check_overlay(stack: Path) -> None:
     show = ["config", "--format", "json"]
     # Held in memory: both outputs contain the secrets.
     base = json.loads(sh(*command, *show))
-    merged = json.loads(sh(*command, "-f", str(OVERLAY), *show))
+    merged = json.loads(sh(*command, "-f", str(OVERLAYS[stack.name]), *show))
     if found := reh_config.forbidden(base, merged):
         raise RehearsalError(f"the overlay changes more than it may: {', '.join(found)}")
 
@@ -242,6 +242,67 @@ def new_invite() -> str:
     raise RehearsalError("no invite code was created")
 
 
+def server_script(folder: Path, name: str, *arguments: str) -> tuple[int, str]:
+    """One of the other server scripts, from `folder`: its own main, with the same fake."""
+    script = run_path(str(folder / "scripts" / name))
+    real = script["backup"]["_run"] if "backup" in script else script["_run"]
+    parts = {"run": reh_host.faked_run(real, Signature.ACCEPTED)}
+    if name == "prod_restore.py":
+        parts |= {"fetch": reh_host.fake_fetch, "project": PROJECT}
+    errors = io.StringIO()
+    with redirect_stderr(errors):
+        code = script["main"](list(arguments), **parts)
+    print(reh_host.scrub(errors.getvalue()), end="", flush=True)
+    return code, errors.getvalue()
+
+
+def must_run(folder: Path, name: str, *arguments: str) -> None:
+    code, _ = server_script(folder, name, *arguments)
+    if code:
+        raise RehearsalError(f"{name} {' '.join(arguments)} failed")
+
+
+def table_rows() -> dict[str, int]:
+    """Rows per table of the live database."""
+    count = "query_to_xml(format('SELECT count(*) AS c FROM public.%I', table_name),"
+    statement = (
+        f"SELECT table_name, (xpath('/row/c/text()', {count} false, true, '')))[1]"
+        " FROM information_schema.tables"
+        " WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+    )
+    lines = query(statement).splitlines()
+    return {name: int(rows) for name, _, rows in (line.partition("|") for line in lines)}
+
+
+def contents(table: str) -> str:
+    """A digest of every value in a table."""
+    return query(f"SELECT md5(string_agg(t::text, ',' ORDER BY id)) FROM public.{table} t")
+
+
+def set_up_backups() -> None:
+    password = reh_host.new_secret()
+    with (CONFIG_DIR / "restic.env").open("a") as file:
+        file.write(f"RESTIC_REPOSITORY=/rehearsal/repo\nRESTIC_PASSWORD={password}\n")
+
+
+def check_units(releases: reh_host.Releases) -> None:
+    """systemd accepts the units, and what they start is where they say."""
+    units = sorted((releases.work / "docker" / "systemd").glob("fastapi-*"))
+    installed = [shutil.copy(unit, "/etc/systemd/system/") for unit in units]
+    sh("systemctl", "daemon-reload")
+    command = ["systemd-analyze", "verify", *installed]
+    done = subprocess.run(command, capture_output=True, text=True)
+    complaints = [line for line in done.stderr.splitlines() if "fastapi-" in line]
+    if done.returncode or complaints:
+        raise RehearsalError("systemd does not accept the units:\n" + "\n".join(complaints))
+
+    for unit in units:
+        for line in unit.read_text().splitlines():
+            if line.startswith("ExecStart=") and not Path(line.split()[1]).is_file():
+                raise RehearsalError(f"{unit.name} starts a file that does not exist")
+    print(f"systemd accepts {len(units)} units")
+
+
 # Scenarios
 
 
@@ -303,7 +364,74 @@ def release(releases: reh_host.Releases) -> None:
     summarize(usage.report(sorted(set(images))))
 
 
-SCENARIOS = {"release": release}
+# Changed on purpose by scripts/prod_restore.sql, or by the newer release's migration.
+EMPTIED = ("refresh_tokens", "email_tokens")
+MOVED = ("alembic_version", "rehearsal_added")
+
+
+def data(releases: reh_host.Releases) -> None:
+    """Backup, restore test, systemd units, and a restore into an empty database."""
+    step("fresh install and data")
+    must_deploy(releases, "first")
+    account = reh_flow.journey(new_invite())
+    current = STATE_DIR / "current"
+
+    step("backup with restic")
+    set_up_backups()
+    must_run(current, "prod_backup.py", "init")
+    before = table_rows()
+    kept = {table: contents(table) for table in ("users", "items")}
+    must_run(current, "prod_backup.py", "run")
+    if not (STATE_DIR / "backup.ok").is_file():
+        raise RehearsalError("the backup left no backup.ok")
+    if list((STATE_DIR / "backups" / "nightly").glob("*")):
+        raise RehearsalError("an uploaded dump was left on the server")
+    must_run(current, "prod_backup.py", "prune")
+
+    step("restore test")
+    must_run(current, "prod_restore_test.py")
+    if not (STATE_DIR / "restore-test.ok").is_file():
+        raise RehearsalError("the restore test left no restore-test.ok")
+    label = "label=com.docker.compose.project=fastapi-restore-test"
+    if sh("docker", "ps", "--all", "--quiet", "--filter", label).strip():
+        raise RehearsalError("the restore test left containers behind")
+
+    step("systemd units")
+    check_units(releases)
+
+    step("a restore never overwrites data")
+    commit = releases.checkout("upgrade")
+    code, errors = server_script(releases.work, "prod_restore.py", commit, "latest")
+    if not code or "the database is not empty" not in errors:
+        raise RehearsalError("a restore over live data was not refused")
+    reh_flow.check_data(account)
+
+    step("restore into an empty database, with a newer release")
+    token = reh_flow.login(account)
+    before["refresh_tokens"] = table_rows()["refresh_tokens"]
+    sh(*compose(), "rm", "--stop", "--force", "db")
+    sh("docker", "volume", "rm", f"{PROJECT}_postgres_data")
+    must_run(releases.work, "prod_restore.py", commit, "latest")
+
+    after = table_rows()
+    wrong = [
+        name
+        for name, rows in before.items()
+        if name not in MOVED and after.get(name) != (0 if name in EMPTIED else rows)
+    ]
+    if wrong or not before["refresh_tokens"]:
+        raise RehearsalError(f"restored row counts differ: {', '.join(wrong)}")
+    if any(contents(table) != digest for table, digest in kept.items()):
+        raise RehearsalError("restored users or items differ")
+    if recorded("APP") != commit:
+        raise RehearsalError("the restore did not record its release")
+    # Logins from before the restore are over.
+    reh_flow.call("GET", "/api/v1/items", 401, token=token)
+    reh_flow.check_data(account)
+    print(f"Rows compared in {len(before)} tables")
+
+
+SCENARIOS = {"release": release, "data": data}
 
 
 def show_logs() -> None:
@@ -334,7 +462,8 @@ def main(argv: list[str]) -> int:
 
         step("server setup and certificate")
         set_up_server(releases)
-        check_overlay(releases.work / "compose.prod.yaml")
+        for name in OVERLAYS:
+            check_overlay(releases.work / name)
         start_fakes()
         issue_certificate(releases)
 

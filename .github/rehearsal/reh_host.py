@@ -44,7 +44,11 @@ POSTGRES = "fastapi-ai-agent-platform-postgres:ci"
 # A published main commit: its signature is checked for real.
 PUBLISHED = "64879841fa62c5938b0936bd0cdffc7d9c337699"
 FLOOR_LINE = 'FIRST_RELEASE = "'
-OVERLAYS = {"compose.prod.yaml": WORK / "compose.rehearsal.yaml"}
+REPOSITORY_DIR = WORK / "restic-repo"
+OVERLAYS = {
+    "compose.prod.yaml": WORK / "compose.rehearsal.yaml",
+    "compose.restore-test.yaml": WORK / "compose.restore-test.rehearsal.yaml",
+}
 DAYS = "2"
 
 # Every generated secret, so that nothing printed can hold one.
@@ -185,7 +189,9 @@ def remove_host(name: str) -> None:
 def prepare_files() -> None:
     """What the overlay mounts."""
     make_authority()
-    shutil.copy(FOLDER / "compose.rehearsal.yaml", OVERLAYS["compose.prod.yaml"])
+    for overlay in OVERLAYS.values():
+        shutil.copy(FOLDER / overlay.name, overlay)
+    REPOSITORY_DIR.mkdir(mode=0o700, exist_ok=True)
     password = new_secret()
     (CERTS / "smtp-auth").write_text(f"{SMTP_USER}:{password}\n")
     (CERTS / "smtp-auth").chmod(0o644)

@@ -1,5 +1,5 @@
 # Added to compose.prod.yaml for the CI rehearsal only, never on a server. It adds three
-# fake servers and points four settings at them. rehearse.py fails on any other difference
+# fake servers, points four settings at them and gives restic a local repository. rehearse.py fails on any other difference
 # between the merged configuration and compose.prod.yaml.
 #
 #   worker --egress--> simulator (OpenAI)      certbot --acme--> pebble (Let's Encrypt)
@@ -28,6 +28,13 @@ services:
         source: /var/lib/rehearsal/ca.pem
         target: /rehearsal/ca.pem
         read_only: true
+
+  # The repository that restic.env names: a folder on the runner, not another server.
+  restic:
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/restic-repo
+        target: /rehearsal/repo
 
   simulator:
     image: fastapi-ai-agent-platform-simulator:ci

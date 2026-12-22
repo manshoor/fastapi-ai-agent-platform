@@ -84,10 +84,19 @@ def test_only_the_attestation_address_is_answered():
         reh_host.fake_fetch("https://api.github.com/repos/other/thing")
 
 
+def test_the_restore_test_overlay_only_mounts_the_repository():
+    file = FOLDER / "compose.restore-test.rehearsal.yaml"
+    services = yaml.safe_load(file.read_text())["services"]
+    assert set(services) == {"restic"} and set(services["restic"]) == {"volumes"}
+    command = ["docker", "compose", "-f", "/x/compose.restore-test.yaml", "up"]
+    assert reh_host.with_overlay(command)[4:6] == ["-f", str(reh_host.WORK / file.name)]
+
+
 def test_the_overlay_adds_three_fakes_and_changes_four_settings():
     services = overlay()["services"]
     assert set(overlay()) == {"services"}
-    assert set(services) == ADDED | {"certbot", "worker", "mailer"}
+    assert set(services) == ADDED | {"certbot", "worker", "mailer", "restic"}
+    assert set(services["restic"]) == {"volumes"}
     assert set(services["worker"]) == {"environment"}
     assert set(services["worker"]["environment"]) == {"OPENAI_BASE_URL"}
     assert set(services["mailer"]) == set(services["certbot"]) == {"environment", "volumes"}
