@@ -235,7 +235,7 @@ def test_check_is_a_dry_run(tmp_path):
     code, commands = run(tmp_path, "check", "--agree-tos")
     assert code == 0
     (start, request) = commands
-    assert start[-5:] == ["up", "--wait", "--detach", "--no-deps", "edge"]
+    assert start[-7:-5] == ["up", "--wait"] and start[-3:] == ["--detach", "--no-deps", "edge"]
     assert "--dry-run" in request
     assert request[request.index("-d") + 1] == DOMAIN
 
@@ -315,6 +315,21 @@ def test_certificates_use_the_files_of_the_running_release(tmp_path):
 def test_issue_can_replace_a_certificate_that_is_not_due(tmp_path):
     _, commands = run(tmp_path, "issue", "--agree-tos", "--replace")
     assert "--force-renewal" in commands[1] and "--keep-until-expiring" not in commands[1]
+
+
+@pytest.mark.parametrize("action", [("check",), ("issue",)])
+def test_certificates_do_not_start_an_edge_a_deploy_left_stopped(tmp_path, capsys, action):
+    """That would open an app that was not checked."""
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+    code, commands = run(tmp_path, *action, "--agree-tos")
+    assert code != 0 and not commands
+    assert "edge.stopped" in capsys.readouterr().err
+
+
+def test_the_certificate_edge_start_has_a_limit(tmp_path):
+    _, commands = run(tmp_path, "issue", "--agree-tos")
+    assert "--wait-timeout" in commands[0]
 
 
 def test_compose_reads_the_release_file_once_it_exists(tmp_path):

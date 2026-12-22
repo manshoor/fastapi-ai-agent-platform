@@ -84,6 +84,10 @@ PUBLIC_FILE = 0o644
 DOCKER_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
+# Seconds. A wait left over from a killed run must end, or it holds the lock for ever.
+WAIT_SECONDS = 600
+# In the state folder while the edge is stopped on purpose. prod_certs.py reads the name.
+EDGE_STOPPED = "edge.stopped"
 
 # (command, file for its stdout) -> (exit code, stdout)
 _Runner = Callable[..., tuple[int, str]]
@@ -270,9 +274,17 @@ class _Deployer:
         extra = () if stdin is None else (stdin,)
         code, text = self.run(command, output, *extra)
         if code:
+            self.stop.check()
             # Compose commands carry long paths: name the last few words.
             raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
         return text
+
+    def _code(self, command: list[str]) -> int:
+        """For a command whose failure is an answer: git and openssl."""
+        self.stop.check()
+        code, _ = self.run(command, None)
+        self.stop.check()
+        return code
 
     def _command(self, release: Path, *arguments: str) -> list[str]:
         command = ["docker", "compose", "--project-name", self.project]
@@ -286,7 +298,7 @@ class _Deployer:
         return self._compose(release, "ps", "--all", "--quiet", service).split()
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
-        return self.run(["git", "merge-base", "--is-ancestor", older, newer])[0] == 0
+        return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0
 
     # Checks
 
@@ -354,10 +366,10 @@ class _Deployer:
         # The issuer first: the one-day placeholder would also fail the expiry check.
         if "placeholder" in self._ok([*command, "-issuer"]):
             raise DeployError("no certificate yet: run scripts/prod_certs.py issue first")
-        if self.run([*command, "-checkend", "86400"])[0]:
+        if self._code([*command, "-checkend", "86400"]):
             raise DeployError("the certificate ends within a day: run scripts/prod_certs.py issue")
         # Browsers, and the smoke test, refuse a staging or test certificate.
-        if self.run(["openssl", "verify", "-untrusted", certificate, certificate])[0]:
+        if self._code(["openssl", "verify", "-untrusted", certificate, certificate]):
             raise DeployError(
                 "this server does not trust the certificate (a staging one?): "
                 "run scripts/prod_certs.py issue --agree-tos --replace"
@@ -414,7 +426,8 @@ class _Deployer:
 
     def _up(self, release: Path, *arguments: str) -> None:
         # Always --no-deps: an old image cannot run `alembic upgrade` on a newer schema.
-        self._compose(release, "up", "--wait", "--detach", *arguments)
+        limit = ["--wait", "--wait-timeout", str(WAIT_SECONDS)]
+        self._compose(release, "up", *limit, "--detach", *arguments)
 
     def _database_runs(self, release: Path) -> bool:
         return bool(self._compose(release, "ps", "--status", "running", "--quiet", "db").strip())
@@ -471,9 +484,18 @@ class _Deployer:
             ):
                 raise DeployError(f"{service} does not run the verified image")
 
+    @property
+    def marker(self) -> Path:
+        return self.state / EDGE_STOPPED
+
+    def _stop(self, release: Path, *services: str) -> None:
+        # Written first: a kill between the two must not leave a stopped edge unmarked.
+        self.marker.touch()
+        self._compose(release, "stop", *services)
+
     def _serve(self, release: Path) -> None:
         """Behind a stopped edge: start the app and probe sign-up. Then open and test."""
-        self._compose(release, "stop", "edge")
+        self._stop(release, "edge")
         self._up(release, "--no-deps", *APP_SERVICES)
         self._check_running(release)
         self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
@@ -481,11 +503,12 @@ class _Deployer:
         self._up(release, "--force-recreate", "--no-deps", "edge")
         script = self.stack.parent / "scripts" / "prod_smoke.py"
         self._ok([sys.executable, str(script), "--domain", self.domain])
+        self.marker.unlink(missing_ok=True)
 
     def _take_offline(self) -> str:
         """Stop the edge and the app; says what happened."""
         try:
-            self._compose(self.candidate, "stop", "edge", *APP_SERVICES)
+            self._stop(self.candidate, "edge", *APP_SERVICES)
         except DeployError as error:
             return f"could not stop the site ({error}): stop it by hand now"
         return "the site is offline"
@@ -495,9 +518,13 @@ class _Deployer:
         folder = self.state / "releases" / commit
         for name in RELEASE_FILES:
             content = self._ok(["git", "show", f"{commit}:{name}"])
-            (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            (folder / name).write_text(content)
-            (folder / name).chmod(PUBLIC_FILE)
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Renamed into place: a cut write never looks like a saved file.
+            scratch = target.with_name(target.name + ".tmp")
+            scratch.write_text(content)
+            scratch.chmod(PUBLIC_FILE)
+            scratch.replace(target)
         return folder / STACK.name
 
     def _switch(self) -> None:
@@ -532,7 +559,54 @@ class _Deployer:
         scratch.symlink_to(release.relative_to(self.state))
         scratch.replace(self.state / "current")
 
+    def _by_hand(self, release: Path, *arguments: str) -> str:
+        """A command for the operator's shell, which must not add its own variables."""
+        clean = ["env", "-i", *(f"{k}={v}" for k, v in _docker_environment().items())]
+        return shlex.join([*clean, *self._command(release, *arguments)])
+
+    def _database_repair(self, running: _Release) -> str:
+        """Puts the recorded database image back."""
+        stack, self.stack = self.stack, self._files_of(running.app.commit)
+        wait = ["--wait", "--wait-timeout", str(WAIT_SECONDS)]
+        command = self._by_hand(self.current, "up", *wait, "--detach", "--no-deps", "db")
+        self.stack = stack
+        return command
+
+    def _check_database(self, running: _Release, *also: str) -> None:
+        """A database off its pin fails every later check, on the way back too: find it now."""
+        inspect = ["docker", "inspect", "--format", "{{.Config.Image}}"]
+        for container in self._containers(self.current, "db"):
+            image = self._ok([*inspect, container]).strip()
+            if image not in (running.postgres.image, *also):
+                raise DeployError(
+                    f"the database runs {image}, not the recorded {running.postgres.image}. "
+                    f"Nothing was changed. Repair: {self._database_repair(running)}"
+                )
+
+    def _recover(self) -> None:
+        """A killed run left the edge stopped: serve the recorded release before anything
+        that needs GitHub, the registry, disk space or the certificate check."""
+        running = _read_release(self.current)
+        if not self.marker.exists() or not running:
+            return
+        _say("The edge was left stopped: starting the recorded release first.", sys.stdout)
+        candidate = self.stack
+        try:
+            self.stack = self._files_of(running.app.commit)
+            self._serve(self.current)
+        except DeployError as error:
+            # It may have opened the edge before failing: never leave that open.
+            if self.stop.pending:
+                self.stop.ignore()
+            self._stop(self.current, "edge")
+            _say(f"The recorded release could not be served: {error}", sys.stderr)
+            if self.stop.stopped:
+                raise
+        finally:
+            self.stack = candidate
+
     def deploy(self, commit: str, options: argparse.Namespace) -> None:
+        self._recover()
         self._check_commit(commit)
         self._check_checkout(commit)
         self._check_host()
@@ -542,9 +616,8 @@ class _Deployer:
             raise DeployError("older than the database schema: use rollback")
         if running and not self._database_runs(self.current):
             self.stack = self._files_of(running.app.commit)
-            up = self._command(self.current, "up", "--detach", "--no-deps", "db")
-            clean = ["env", "-i", *(f"{k}={v}" for k, v in _docker_environment().items())]
-            start = shlex.join([*clean, *up])
+            wait = ["--wait", "--wait-timeout", str(WAIT_SECONDS)]
+            start = self._by_hand(self.current, "up", *wait, "--detach", "--no-deps", "db")
             raise DeployError(
                 f"the database is not running, so it cannot be dumped. Start: {start}"
             )
@@ -554,6 +627,9 @@ class _Deployer:
             database = running.postgres
         else:
             database = self._verified(POSTGRES_IMAGE, commit)
+        if running:
+            # The image this run moves to is allowed: running it again is a repair.
+            self._check_database(running, database.image)
         release = _Release(app=app, migrate=app, postgres=database)
         self._prepare(release)
 
@@ -567,7 +643,13 @@ class _Deployer:
                 f"this release would recreate {', '.join(changed)}, which restarts them. "
                 "Nothing was changed. Run again with --recreate-stores"
             )
-        self._up(self.candidate, "--no-deps", "db")
+        try:
+            self._up(self.candidate, "--no-deps", "db")
+        except DeployError as error:
+            if not running or database == running.postgres:
+                raise
+            repair = self._database_repair(running)
+            raise DeployError(f"{error}. Put the recorded database back: {repair}") from None
         if running:
             # The database now runs this image: a later deploy must not move it back.
             running = replace(running, postgres=database)
@@ -581,6 +663,7 @@ class _Deployer:
         self._switch()
 
     def rollback(self, commit: str) -> None:
+        self._recover()
         self._check_commit(commit)
         self._check_checkout(commit)
         self._check_host()
@@ -590,6 +673,7 @@ class _Deployer:
         # The recorded commit itself: repairs a switch that a kill left half-way.
         if not self._is_ancestor(commit, running.app.commit):
             raise DeployError("rollback goes to the recorded app or an older commit")
+        self._check_database(running)
         self.stack = self._files_of(commit)
         self._prepare(replace(running, app=self._verified(IMAGE, commit)))
         self._switch()

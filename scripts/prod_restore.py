@@ -44,7 +44,7 @@ TABLES = (
 
 class _Restorer(deploy["_Deployer"]):
     @property
-    def marker(self) -> Path:
+    def load_mark(self) -> Path:
         return self.state / "restore.started"
 
     def _check_empty(self, digest: str) -> bool:
@@ -53,7 +53,7 @@ class _Restorer(deploy["_Deployer"]):
         count = self._compose(self.candidate, "exec", "-T", "db", *query).strip()
         if count == "0":
             return True
-        if self.marker.exists() and self.marker.read_text().strip() == digest:
+        if self.load_mark.exists() and self.load_mark.read_text().strip() == digest:
             return False
         raise DeployError(
             "the database is not empty. A restore never overwrites data: "
@@ -94,11 +94,11 @@ class _Restorer(deploy["_Deployer"]):
 
         self._rotate_jwt_secret()
         self.switching = True
-        self._compose(self.candidate, "stop", "edge", *deploy["APP_SERVICES"])
+        self._stop(self.candidate, "edge", *deploy["APP_SERVICES"])
         self._up(self.candidate, "--no-deps", "db")
         if self._check_empty(digest):
             backup["check_contents"](self, self.candidate, folder, manifest)
-            self.marker.write_text(digest + "\n")
+            self.load_mark.write_text(digest + "\n")
             clean_up = CLEAN_UP.read_text()
             backup["load_dump"](self, self.candidate, folder, manifest, clean_up)
 
@@ -109,7 +109,7 @@ class _Restorer(deploy["_Deployer"]):
         self._compose(self.candidate, "run", "--rm", "--no-deps", "topic-init")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "migrate")
         self._switch()
-        self.marker.unlink()
+        self.load_mark.unlink()
         backup["empty_folder"](self.state / "restore")
 
 

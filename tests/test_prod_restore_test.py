@@ -48,7 +48,7 @@ def test_a_good_backup_is_stamped_and_removed(dirs):  # noqa: F811
     assert act(dirs, server) == 0
     assert (dirs[1] / "restore-test.ok").exists()
     assert not (dirs[1] / "restore-test").exists()
-    assert server.index("up --wait --detach db") < server.index("pg_restore")
+    assert server.index("up --wait --wait-timeout 600 --detach db") < server.index("pg_restore")
     assert "down --volumes" in server.lines()[-1]
 
 
