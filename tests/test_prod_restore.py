@@ -87,7 +87,9 @@ def test_restore_on_a_new_server(dirs):  # noqa: F811
     assert len(server.loads) == 1
     assert "UPDATE public.ai_jobs" in " ".join(server.loads[0])
     assert release(state)["APP_COMMIT"] == NEW
-    assert not (state / "restore.started").exists() and not (state / "restore").exists()
+    assert not (state / "restore.started").exists()
+    # Kept and empty: restic mounts it, and every later backup needs the mount.
+    assert list((state / "restore").iterdir()) == []
 
 
 @pytest.mark.parametrize(

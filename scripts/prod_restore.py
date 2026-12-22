@@ -111,7 +111,7 @@ class _Restorer(deploy["_Deployer"]):
         self._compose(self.candidate, "run", "--rm", "--no-deps", "migrate")
         self._switch()
         self.marker.unlink()
-        shutil.rmtree(self.state / "restore", ignore_errors=True)
+        backup["empty_folder"](self.state / "restore")
 
 
 def main(argv: list[str], run=backup["_run"], fetch=deploy["_fetch"], project: str = "") -> int:

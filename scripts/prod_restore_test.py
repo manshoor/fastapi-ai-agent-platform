@@ -57,17 +57,21 @@ def _check(stack, manifest: dict) -> None:
 def _test(stack) -> None:
     # Left by a killed run.
     _remove(stack)
-    folder = backup["fetch_snapshot"](stack, stack.current, "latest", "restore-test")
     try:
+        folder = backup["fetch_snapshot"](stack, stack.current, "latest", "restore-test")
         manifest = backup["read_manifest"](folder)
         stack._up(stack.current, "db")
         backup["check_contents"](stack, stack.current, folder, manifest)
         backup["load_dump"](stack, stack.current, folder, manifest, CLEAN_UP.read_text())
         _check(stack, manifest)
     finally:
-        _remove(stack)
-        # It holds every account.
-        shutil.rmtree(stack.state / "restore-test", ignore_errors=True)
+        try:
+            _remove(stack)
+        finally:
+            # It holds every account, so it goes even when the containers cannot.
+            fetched = stack.state / "restore-test"
+            if fetched.exists():
+                shutil.rmtree(fetched)
     (stack.state / "restore-test.ok").write_text(datetime.now(UTC).isoformat() + "\n")
 
 

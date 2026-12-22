@@ -107,6 +107,9 @@ def open_stack(config: Path, run, project: str, *, fresh: Path | None = None):
 
 
 def restic(stack, *arguments: str, release: Path | None = None) -> str:
+    # The container's mounts must exist: Compose never creates them.
+    for name in ("backups", "restore"):
+        (stack.state / name).mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
     command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic", *arguments]
     return stack._ok(stack._command(release or stack.current, *command))
 
@@ -160,6 +163,11 @@ def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
         raise DeployError("the dump does not match its manifest")
 
 
+def empty_folder(folder: Path) -> None:
+    for left in folder.iterdir():
+        shutil.rmtree(left) if left.is_dir() else left.unlink()
+
+
 def fetch_snapshot(stack, release: Path, snapshot: str, folder: str = "restore") -> Path:
     """The folder of one backup, restored from the repository into <state>/<folder>.
 
@@ -167,8 +175,7 @@ def fetch_snapshot(stack, release: Path, snapshot: str, folder: str = "restore")
     """
     target = stack.state / folder
     target.mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
-    for left in target.iterdir():
-        shutil.rmtree(left) if left.is_dir() else left.unlink()
+    empty_folder(target)
     check_restic_env(stack.config)
     select = ["--tag", TAG, "--host", HOST, "--target", "/restore"]
     restic(stack, "restore", snapshot, *select, release=release)

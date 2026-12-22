@@ -153,6 +153,12 @@ def test_snapshots_are_listed_on_a_server_with_nothing_deployed(dirs):
     assert act(dirs, Server(), "run") != 0
 
 
+def test_the_folders_restic_mounts_are_there(dirs):
+    (dirs[1] / "restore").rmdir()
+    assert act(dirs, Server(), "prune") == 0
+    assert (dirs[1] / "restore").is_dir() and (dirs[1] / "backups").is_dir()
+
+
 def test_prune_keeps_14_days_and_8_weeks(dirs):
     server = Server()
     assert act(dirs, server, "prune") == 0

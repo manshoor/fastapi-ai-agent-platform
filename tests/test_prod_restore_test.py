@@ -69,7 +69,32 @@ def test_nothing_is_left_after_a_failure(dirs, failing):  # noqa: F811
         assert "down --volumes" in server.lines()[-1]
 
 
-def test_every_command_names_the_test_project(dirs):  # noqa: F811
+@pytest.mark.parametrize("failing", ["restic restore", "down --volumes"])
+def test_the_fetched_accounts_are_removed_after_any_failure(dirs, failing):  # noqa: F811
+    class Partly(Weekly):
+        """restic writes what it has before it fails; `down` works the first time."""
+
+        downs = 0
+
+        def __call__(self, command, output=None, stdin=None):
+            line = " ".join(command)
+            if "restic restore" in line:
+                make_backup(self.state / "restore-test" / "half")
+                if failing == "restic restore":
+                    return 1, ""
+                return 0, ""
+            if "down --volumes" in line:
+                self.downs += 1
+                if failing == "down --volumes" and self.downs > 1:
+                    return 1, ""
+            return super().__call__(command, output, stdin)
+
+    assert act(dirs, Partly(dirs[1])) != 0
+    assert not (dirs[1] / "restore-test").exists()
+    assert not (dirs[1] / "restore-test.ok").exists()
+
+
+def test_every_command_names_the_test_project(dirs):  # noqa: F811  # noqa: F811
     server = Weekly(dirs[1])
     act(dirs, server)
     for command in server.commands:
