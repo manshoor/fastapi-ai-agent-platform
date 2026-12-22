@@ -344,6 +344,18 @@ def test_rollback_moves_only_the_app(dirs):
     assert all("--no-deps" in line for line in server.lines() if " up " in line)
 
 
+def test_rollback_to_an_app_without_the_protections_stops_nothing(dirs):
+    installed(dirs, NEW)
+    before = release(dirs[1])
+    # An older app writes no usage rows and has no daily limit: release-check says so.
+    server = Server(failing="release-check")
+    assert act(dirs, server, "rollback", OLD) != 0
+    checked = server.environments[server.index("run --rm --no-deps release-check")]
+    assert f"APP_COMMIT={OLD}" in checked
+    assert not server.ran(" stop ") and not server.ran(" up ")
+    assert release(dirs[1]) == before
+
+
 def test_a_failed_rollback_returns_to_the_newer_app(dirs):
     installed(dirs, NEW)
     assert act(dirs, Server(failing="prod_smoke.py"), "rollback", OLD) != 0
