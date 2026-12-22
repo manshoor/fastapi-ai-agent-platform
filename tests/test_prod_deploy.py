@@ -441,11 +441,12 @@ def test_the_certificate_timer_cannot_run_during_a_deploy(dirs):
     assert len(seen) == 1 and seen[0] != 0
 
 
-def test_a_deploy_cannot_start_while_the_lock_is_held(dirs):
+@pytest.mark.parametrize("action", ["deploy", "rollback"])
+def test_no_release_starts_while_the_lock_is_held(dirs, action):
     with open(dirs[1] / "deploy.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         server = Server()
-        assert act(dirs, server, "deploy", NEW) != 0
+        assert act(dirs, server, action, NEW) != 0
     assert server.commands == []
 
 

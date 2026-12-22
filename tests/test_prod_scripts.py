@@ -134,6 +134,23 @@ def test_a_rerun_refuses_an_unknown_mail_setting(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "line",
+    [
+        "SMTP_PASSWORD local-fake",
+        "SMTP_PASSWORD: local-fake",
+        "SMTP_PASSWORD local-fake=",
+        "SMTP_PASSWORD",
+    ],
+)
+def test_a_malformed_mail_line_is_refused_without_its_value(tmp_path, line):
+    config, _ = initialize(tmp_path)
+    (config / "mail.env").write_text(f"# comment\n{line}\n")
+    with pytest.raises(ValueError, match="line 2") as refused:
+        initialize(tmp_path)
+    assert "local-fake" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
     "domain",
     ["", "localhost", "a.test; return 200", "a test.com", "-a.test", "a..test", "a.test\n"],
 )

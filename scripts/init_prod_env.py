@@ -114,15 +114,22 @@ def _read_env(path: Path) -> dict[str, str]:
 
 
 def unknown_mail_names(text: str) -> list[str]:
-    """SMTP_* and MAIL_* settings the mailer would ignore without a word."""
+    """SMTP_* and MAIL_* lines the mailer would ignore without a word.
+
+    Returns the setting's name, or the line number where the line is not NAME=value: the
+    rest of such a line may be a password, so it is never repeated.
+    """
     known = set(re.findall(r"^# ([A-Z_]+)=", MAIL_TEMPLATE, re.MULTILINE))
-    lines = [line for line in text.splitlines() if not line.startswith("#")]
-    names = [line.partition("=")[0] for line in lines]
-    return [
-        name.strip()
-        for name in names
-        if name.strip().startswith(("SMTP_", "MAIL_")) and name not in known
-    ]
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith(("SMTP_", "MAIL_")):
+            continue
+        name, equals, _ = line.partition("=")
+        if not equals or not re.fullmatch(r"[A-Z0-9_]+", name.strip()):
+            found.append(f"line {number}")
+        elif name not in known:
+            found.append(name.strip())
+    return found
 
 
 def initialize(config: Path, state: Path, domain: str) -> None:
