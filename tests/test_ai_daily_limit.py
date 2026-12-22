@@ -160,6 +160,27 @@ async def test_deleting_an_account_does_not_free_the_global_count(app, client, a
     assert (await submit(client, other, foreign)).status_code == 503
 
 
+async def test_account_deletion_keeps_usage_and_blocks_rewrites(app, client, account, item):
+    limits(app, owner=1)
+    owner = await account()
+    created = await item(owner)
+    assert (await submit(client, owner, created)).status_code == 202
+    deleted = await client.request(
+        "DELETE",
+        "/api/v1/auth/me",
+        headers=owner["headers"],
+        json={"password": "a-secure-password-123"},
+    )
+    assert deleted.status_code == 204
+
+    async with app.state.session_factory() as session:
+        assert (await session.scalars(select(AIUsage.owner_id))).all() == [None]
+    # The token is still valid: a new key and a second try both say the account is gone.
+    for _ in range(2):
+        assert (await submit(client, owner, created)).status_code == 401
+    assert await usage_count(app) == 1
+
+
 async def test_prune_removes_only_rows_older_than_thirty_days(app):
     await add_usage(app, None, timedelta(days=31), timedelta(days=32), timedelta(days=29))
     factory = app.state.session_factory
