@@ -1,6 +1,7 @@
 """Deploy, rollback and production smoke. Docker, git and gh are faked."""
 
 import ast
+import fcntl
 import json
 import shutil
 import ssl
@@ -20,6 +21,7 @@ SCRIPTS = ROOT / "scripts"
 deploy = run_path(str(SCRIPTS / "prod_deploy.py"))
 smoke = run_path(str(SCRIPTS / "prod_smoke.py"))
 init = run_path(str(SCRIPTS / "init_prod_env.py"))
+certs = run_path(str(SCRIPTS / "prod_certs.py"))
 
 # A straight history: FLOOR, then OLD, then NEW. BELOW is before the floor.
 BELOW, FLOOR, OLD, NEW = ("0" * 40, "1" * 40, "2" * 40, "3" * 40)
@@ -411,6 +413,40 @@ def test_full_mail_settings_are_accepted(dirs):
         "EMAIL_LINK_BASE_URL=https://app.example.test\n"
     )
     assert act(dirs, Server(), "deploy", NEW) == 0
+
+
+@pytest.mark.parametrize("name", ["SMTP_PASWORD", "MAIL_POLL", "SMTP_HOST "])
+def test_an_unknown_mail_setting_is_refused(dirs, capsys, name):
+    (dirs[0] / "mail.env").write_text(MAIL + f"{name}=local-fake\n")
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("imagetools")
+    errors = capsys.readouterr().err
+    assert name.strip() in errors and "local-fake" not in errors
+
+
+def test_the_certificate_timer_cannot_run_during_a_deploy(dirs):
+    installed(dirs)
+    seen = []
+
+    class DuringDeploy(Server):
+        def run(self, command, output=None):
+            if "no-deps migrate" in " ".join(command):
+                arguments = ["--config-dir", str(dirs[0]), "renew"]
+                seen.append(certs["main"](arguments, lambda step: seen.append(step) or 0))
+            return super().run(command, output)
+
+    assert act(dirs, DuringDeploy(), "deploy", NEW) == 0
+    # Refused, and it ran no command.
+    assert len(seen) == 1 and seen[0] != 0
+
+
+def test_a_deploy_cannot_start_while_the_lock_is_held(dirs):
+    with open(dirs[1] / "deploy.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        server = Server()
+        assert act(dirs, server, "deploy", NEW) != 0
+    assert server.commands == []
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):

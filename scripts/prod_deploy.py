@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from runpy import run_path
 
 # The first commit allowed to run in production: the one that has invite-only sign-up, the
 # item cap and the daily rewrite limits. Empty refuses every deploy and rollback.
@@ -206,6 +207,10 @@ class _Deployer:
 
     def _check_mail(self) -> None:
         """A mailer with bad settings only restarts forever: refuse before deploying."""
+        # The names live with the template, next to this script.
+        setup = run_path(str(Path(__file__).with_name("init_prod_env.py")))
+        if unknown := setup["unknown_mail_names"]((self.config / "mail.env").read_text()):
+            raise DeployError(f"mail.env has unknown settings: {', '.join(unknown)}")
         mail = _read_env(self.config / "mail.env")
         for name in ("SMTP_HOST", "SMTP_FROM"):
             if not mail.get(name):
@@ -226,7 +231,7 @@ class _Deployer:
         if "placeholder" in self._ok([*command, "-issuer"]):
             raise DeployError("no certificate yet: run scripts/prod_certs.py issue first")
         if self.run([*command, "-checkend", "86400"])[0]:
-            raise DeployError("the certificate ends within a day: run scripts/prod_certs.py renew")
+            raise DeployError("the certificate ends within a day: run scripts/prod_certs.py issue")
 
     def _check_commit(self, commit: str) -> None:
         if not self.first_release:
@@ -383,7 +388,7 @@ def _one_at_a_time(state: Path) -> Iterator[None]:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise DeployError("another deploy is running") from None
+            raise DeployError("another deploy or certificate run holds the lock") from None
         yield
 
 

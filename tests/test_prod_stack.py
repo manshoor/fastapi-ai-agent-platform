@@ -2,11 +2,15 @@
 
 import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import yaml
+
+from app.schemas import ItemPage, ItemResponse
 
 ROOT = Path(__file__).resolve().parents[1]
 STACK = ROOT / "compose.prod.yaml"
@@ -190,6 +194,37 @@ def test_the_guarded_services_wait_for_the_check(name):
 
 def test_every_guard_is_set_in_the_stack():
     assert {guard.upper() for guard in GUARDS} <= set(environment("api"))
+
+
+def largest_response() -> int:
+    """A full page of items at the field limits, every character escaped to six bytes."""
+    now = datetime.now(UTC)
+    worst = "\x01"
+    item = ItemResponse(
+        id=uuid4(), title=worst * 200, description=worst * 5000, created_at=now, updated_at=now
+    )
+    page = ItemPage(items=[item] * 100, next_cursor="x" * 512)
+    return len(page.model_dump_json().encode())
+
+
+def directive(name: str) -> int:
+    (value,) = re.findall(rf"^\s*{name} (\d+)m?;", EDGE.read_text(), re.MULTILINE)
+    return int(value)
+
+
+def test_slow_clients_cannot_fill_the_edge_temp_space():
+    body = services()["edge"]
+    assert not any(mount.startswith("/var/cache/nginx") for mount in body["tmpfs"])
+    (cache,) = [m for m in body["volumes"] if m["target"] == "/var/cache/nginx"]
+    assert cache["type"] == "volume" and cache["source"] in stack()["volumes"]
+    per_response = directive("proxy_max_temp_file_size") * 1024**2
+    # nginx takes even the largest response off the API, which holds less memory for it.
+    assert per_response >= largest_response() > 3_000_000
+    # One request per connection (no HTTP/2), and this caps the requests of all clients.
+    assert "http2" not in EDGE.read_text()
+    assert "limit_conn_zone $server_name zone=total:" in EDGE.read_text()
+    deploy_keeps_free = 5 * 1024**3
+    assert directive("limit_conn total") * per_response <= deploy_keeps_free // 2
 
 
 def server_blocks() -> list[str]:

@@ -1,6 +1,7 @@
 """Server setup and certificate scripts. No containers or network."""
 
 import ast
+import fcntl
 import os
 import stat
 import subprocess
@@ -102,6 +103,36 @@ def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
     assert mode(state / "letsencrypt") == 0o700
 
 
+def public_keys(state: Path) -> tuple[bytes, bytes]:
+    """The public key the certificate names, and the one of the private key."""
+    certificate = ["openssl", "x509", "-noout", "-pubkey", "-in", state / "tls" / "fullchain.pem"]
+    key = ["openssl", "pkey", "-pubout", "-in", state / "tls" / "privkey.pem"]
+    return tuple(
+        subprocess.run(command, check=True, capture_output=True).stdout
+        for command in (certificate, key)
+    )
+
+
+@pytest.mark.parametrize("lost", ["fullchain.pem", "privkey.pem"])
+def test_a_rerun_repairs_half_a_placeholder(tmp_path, lost):
+    _, state = initialize(tmp_path)
+    (state / "tls" / lost).unlink()
+    initialize(tmp_path)
+    certificate, key = public_keys(state)
+    assert certificate == key
+    assert mode(state / "tls" / "privkey.pem") == 0o600
+
+
+def test_a_rerun_refuses_an_unknown_mail_setting(tmp_path):
+    config, _ = initialize(tmp_path)
+    (config / "mail.env").write_text("SMTP_HOST=mail.example.test\nSMTP_PASWORD=local-fake\n")
+    with pytest.raises(ValueError, match="SMTP_PASWORD") as refused:
+        initialize(tmp_path)
+    assert "local-fake" not in str(refused.value)
+    (config / "mail.env").write_text("SSL_CERT_FILE=/etc/ssl/test.pem\nMAIL_POLL_SECONDS=2\n")
+    initialize(tmp_path)
+
+
 @pytest.mark.parametrize(
     "domain",
     ["", "localhost", "a.test; return 200", "a test.com", "-a.test", "a..test", "a.test\n"],
@@ -147,6 +178,10 @@ def run(tmp_path: Path, *arguments: str, failing: str | None = None) -> tuple[in
     return code, recorder.commands
 
 
+def starts(commands: list) -> list:
+    return [command for command in commands if "up" in command]
+
+
 def test_check_is_a_dry_run(tmp_path):
     code, commands = run(tmp_path, "check", "--agree-tos")
     assert code == 0
@@ -165,14 +200,31 @@ def test_issue_installs_the_certificate_and_reloads_after_a_check(tmp_path):
     code, commands = run(tmp_path, "issue", "--agree-tos", "--email", "me@example.test")
     assert code == 0
     start, request, install, test, reload = commands
+    assert start[-1] == "edge" and "up" in start
     assert "--agree-tos" in request
     # certbot ignores a failing hook, so installing is its own step with its own exit code.
     assert "--deploy-hook" not in request
+    assert request[request.index("--email") + 1] == "me@example.test"
     assert install[-2:] == ["certbot", "/hooks/install-cert.sh"]
     assert "RENEWED_LINEAGE=/etc/letsencrypt/live/edge" in install
-    assert request[request.index("--email") + 1] == "me@example.test"
     assert test[-3:] == ["edge", "nginx", "-t"]
     assert reload[-4:] == ["edge", "nginx", "-s", "reload"]
+
+
+def test_a_renewal_never_starts_the_edge(tmp_path):
+    code, commands = run(tmp_path, "renew")
+    assert code == 0
+    assert starts(commands) == []
+    assert commands[0][-4:] == ["exec", "-T", "edge", "true"]
+    assert commands[-1][-4:] == ["edge", "nginx", "-s", "reload"]
+
+
+def test_a_stopped_edge_stays_stopped(tmp_path, capsys):
+    """Nothing could answer the challenge, so certbot does not run either."""
+    code, commands = run(tmp_path, "renew", failing="true")
+    assert code == 0
+    assert len(commands) == 1
+    assert "not running" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -183,6 +235,16 @@ def test_a_failed_step_stops_before_the_reload(tmp_path, failing, steps):
     assert code != 0
     assert len(commands) == steps
     assert not any("reload" in command for command in commands)
+
+
+@pytest.mark.parametrize("action", [["check", "--agree-tos"], ["issue", "--agree-tos"], ["renew"]])
+def test_nothing_runs_while_a_deploy_holds_the_lock(tmp_path, capsys, action):
+    _, state = initialize(tmp_path)
+    with open(state / "deploy.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        code, commands = run(tmp_path, *action)
+    assert code != 0 and commands == []
+    assert "another" in capsys.readouterr().err
 
 
 def test_compose_reads_the_release_file_once_it_exists(tmp_path):

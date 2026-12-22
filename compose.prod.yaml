@@ -60,7 +60,6 @@ services:
     entrypoint: ["nginx", "-g", "daemon off;"]
     read_only: true
     tmpfs:
-      - /var/cache/nginx:size=64m
       - /tmp:size=1m
     logging: *logging
     security_opt: ["no-new-privileges:true"]
@@ -70,6 +69,10 @@ services:
     mem_limit: 128m
     restart: unless-stopped
     volumes:
+      # Response temp files, on disk: in memory they would count against mem_limit.
+      - type: volume
+        source: edge_cache
+        target: /var/cache/nginx
       - type: bind
         source: ./docker/edge/nginx.prod.conf
         target: /etc/nginx/nginx.conf
@@ -349,6 +352,7 @@ services:
 volumes:
   postgres_data:
   kafka_data:
+  edge_cache:
 
 networks:
   # The edge publishes its ports from here.

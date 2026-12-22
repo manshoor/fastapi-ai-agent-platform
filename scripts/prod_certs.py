@@ -13,9 +13,11 @@ Standard library only: it runs on the server's own Python.
 """
 
 import argparse
+import fcntl
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +64,43 @@ def _request(args: argparse.Namespace, domain: str) -> list[str]:
     return [*request, "--keep-until-expiring"]
 
 
+@contextmanager
+def _lock(state: Path) -> Iterator[bool]:
+    """The lock of scripts/prod_deploy.py. Yields False while someone else holds it."""
+    with open(state / "deploy.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def _certificate(args: argparse.Namespace, compose: list[str], domain: str, run: Runner) -> int:
+    nginx = [*compose, "exec", "-T", "edge", "nginx"]
+    one_off = [*compose, "--profile", "ops", "run", "--rm", "--no-deps"]
+    # The edge serves the challenge files. A timer must not start one that a deploy or the
+    # operator stopped; check and issue are run by hand, before the first deploy too.
+    if args.action != "renew":
+        steps = [[*compose, "up", "--wait", "--detach", "--no-deps", "edge"]]
+    elif run([*compose, "exec", "-T", "edge", "true"]):
+        print("the edge is not running: nothing renewed. Start it, or run issue.")
+        return 0
+    else:
+        steps = []
+    steps.append([*one_off, "certbot", *_request(args, domain)])
+    # A dry run installs nothing. Otherwise check the config before reloading it.
+    if args.action != "check":
+        install = [*one_off, "--entrypoint", "sh", "-e", f"RENEWED_LINEAGE={LINEAGE}"]
+        steps += [[*install, "certbot", INSTALL], [*nginx, "-t"], [*nginx, "-s", "reload"]]
+
+    for step in steps:
+        if code := run(step):
+            print(f"FAIL: exit {code} at: {' '.join(step[len(compose) :])}", file=sys.stderr)
+            return code
+    return 0
+
+
 def main(argv: list[str], run: Runner = _run) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("action", choices=("check", "issue", "renew"))
@@ -80,23 +119,11 @@ def main(argv: list[str], run: Runner = _run) -> int:
         parser.error("prod.env not found or incomplete: run scripts/init_prod_env.py first")
 
     compose = _compose(args.config_dir, state, args.overlay)
-    one_off = [*compose, "--profile", "ops", "run", "--rm", "--no-deps"]
-    # The edge serves the challenge files, so it must be running.
-    steps = [
-        [*compose, "up", "--wait", "--detach", "--no-deps", "edge"],
-        [*one_off, "certbot", *_request(args, domain)],
-    ]
-    # A dry run installs nothing. Otherwise check the config before reloading it.
-    if args.action != "check":
-        nginx = [*compose, "exec", "-T", "edge", "nginx"]
-        install = [*one_off, "--entrypoint", "sh", "-e", f"RENEWED_LINEAGE={LINEAGE}"]
-        steps += [[*install, "certbot", INSTALL], [*nginx, "-t"], [*nginx, "-s", "reload"]]
-
-    for step in steps:
-        if code := run(step):
-            print(f"FAIL: exit {code} at: {' '.join(step[len(compose) :])}", file=sys.stderr)
-            return code
-    return 0
+    with _lock(state) as held:
+        if not held:
+            print("FAIL: another deploy or certificate run holds the lock", file=sys.stderr)
+            return 1
+        return _certificate(args, compose, domain, run)
 
 
 if __name__ == "__main__":

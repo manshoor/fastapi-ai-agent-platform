@@ -87,10 +87,14 @@ def _write_new(path: Path, content: str, mode: int = PRIVATE_FILE) -> None:
 
 
 def _placeholder_cert(tls: Path, domain: str) -> None:
-    """A one-day self-signed certificate, only when there is none yet."""
+    """A one-day self-signed certificate, unless a complete pair is there."""
     certificate, key = tls / "fullchain.pem", tls / "privkey.pem"
-    if certificate.exists() or key.exists():
+    if certificate.exists() and key.exists():
         return
+    # Half a pair is useless to nginx. Removed first, so that a stop between the two
+    # renames below cannot pair a new key with an old certificate.
+    certificate.unlink(missing_ok=True)
+    key.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=tls) as scratch:
         new_certificate, new_key = Path(scratch, "fullchain.pem"), Path(scratch, "privkey.pem")
         command = ["openssl", "req", "-x509", "-nodes", "-days", "1"]
@@ -107,6 +111,18 @@ def _read_env(path: Path) -> dict[str, str]:
     """KEY=value lines of a file this script wrote."""
     lines = path.read_text().splitlines()
     return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+
+
+def unknown_mail_names(text: str) -> list[str]:
+    """SMTP_* and MAIL_* settings the mailer would ignore without a word."""
+    known = set(re.findall(r"^# ([A-Z_]+)=", MAIL_TEMPLATE, re.MULTILINE))
+    lines = [line for line in text.splitlines() if not line.startswith("#")]
+    names = [line.partition("=")[0] for line in lines]
+    return [
+        name.strip()
+        for name in names
+        if name.strip().startswith(("SMTP_", "MAIL_")) and name not in known
+    ]
 
 
 def initialize(config: Path, state: Path, domain: str) -> None:
@@ -136,6 +152,9 @@ def initialize(config: Path, state: Path, domain: str) -> None:
     _write_new(state / "edge" / "server_name.conf", f"server_name {domain};\n", PUBLIC_FILE)
     _placeholder_cert(state / "tls", domain)
 
+    if unknown := unknown_mail_names((config / "mail.env").read_text()):
+        raise ValueError(f"mail.env has unknown settings: {', '.join(unknown)}")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
@@ -147,7 +166,9 @@ def main() -> None:
         initialize(args.config_dir, args.state_dir, args.domain)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    print(f"Ready: {args.config_dir} and {args.state_dir}. Existing files were left unchanged.")
+    print(
+        f"Ready: {args.config_dir} and {args.state_dir}. Existing config files were left unchanged."
+    )
     print(f"Now add the OpenAI key to {args.config_dir}/openai.env and SMTP to mail.env.")
 
 
