@@ -79,6 +79,7 @@ class Server:
         self.states = {name: "running healthy" for name in status["LONG_RUNNING"]}
         self.log = ""
         self.down: set[str] = set()
+        self.oneoffs: list[str] = []
 
     def __call__(self, command, output=None):
         self.commands.append(command)
@@ -90,7 +91,8 @@ class Server:
                     return 1, "Command failed: OSError\n"
                 return 0, json.dumps({"alerts": self.alerts}) + "\n"
         if "ps" in command:
-            return 0, "".join(f"{n} {s}\n" for n, s in self.states.items())
+            lines = [f"p-{n}-1 {n} {s}\n" for n, s in self.states.items()]
+            return 0, "".join(lines + self.oneoffs)
         if "logs" in command:
             return 0, self.log
         return 0, ""
@@ -197,6 +199,12 @@ def test_stale_stamps_and_a_full_disk_are_reported(host, capsys, monkeypatch):
     out = capsys.readouterr().out
     for key in ("backup:", "restore-test:", "disk:", "site:"):
         assert key in out
+
+
+def test_a_one_off_container_raises_no_alert(host):
+    server, sent = Server(), Sent()
+    server.oneoffs = ["p-api-run-0a1b api exited\n", "p-mailer-run-2c3d mailer exited\n"]
+    assert act(host, server, sent) == 0 and not sent
 
 
 def test_a_held_lock_skips_docker_and_clears_nothing(host, capsys):

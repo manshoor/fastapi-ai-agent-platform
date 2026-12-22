@@ -357,7 +357,13 @@ class _Deployer:
         return self._ok(self._command(release, *arguments))
 
     def _containers(self, release: Path, service: str) -> list[str]:
-        return self._compose(release, "ps", "--all", "--quiet", service).split()
+        """The service's own containers: not those of `compose run`."""
+        found = self._compose(release, "ps", "--all", "--quiet", service).split()
+        if not found:
+            return []
+        label = '{{index .Config.Labels "com.docker.compose.oneoff"}}'
+        oneoff = self._ok(["docker", "inspect", "--format", label, *found]).split()
+        return [name for name, flag in zip(found, oneoff, strict=False) if flag != "True"]
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0

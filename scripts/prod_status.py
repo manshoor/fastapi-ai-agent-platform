@@ -94,13 +94,17 @@ def _application(stack) -> dict[str, str]:
 
 
 def _containers(stack) -> dict[str, str]:
-    code, text = _compose(stack, "ps", "--all", "--format", "{{.Service}} {{.State}} {{.Health}}")
+    code, text = _compose(
+        stack, "ps", "--all", "--format", "{{.Name}} {{.Service}} {{.State}} {{.Health}}"
+    )
     if code:
         return {"container-list": "cannot list the containers: is Docker running?"}
     found = {}
     for line in text.splitlines():
-        service, state, health = [*line.split(), "", ""][:3]
-        found[service] = (state, health)
+        name, service, state, health = [*line.split(), "", "", ""][:4]
+        # `--all` lists the containers of `compose run` too.
+        if f"-{service}-run-" not in name:
+            found[service] = (state, health)
     return {
         f"container-{service}": f"{service} is {' '.join(found.get(service, ('missing',))).strip()}"
         for service in LONG_RUNNING
