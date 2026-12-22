@@ -431,7 +431,8 @@ New submissions return **202**, a `Location` header, and a job containing `id`, 
 | Poll existing job or replay a terminal job | 200 |
 | Missing/foreign item on a fresh submission; missing/foreign job | 404 with no ownership disclosure |
 | Same owner reuses a key for another item/instruction | 409 |
-| Owner admission limit | 429 and `Retry-After` |
+| Owner admission limit or owner daily limit | 429 and `Retry-After` |
+| Global daily limit | 503 and `Retry-After` |
 | Feature disabled, global admission exhausted, or transient DB failure | 503 |
 | Retained job whose content expired | 410, even before physical purge |
 | Invalid request/header | Sanitised 422 |
@@ -439,6 +440,14 @@ New submissions return **202**, a `Location` header, and a job containing `id`, 
 Idempotency is owner-scoped and compares the item ID and validated instruction, not the item's current contents. Exact replays therefore keep the original snapshot after edits or deletion. Matching replays are resolved before a fresh ownership lookup; conflicting replays disclose no target-item existence. Only key/request digests are retained, not raw idempotency keys.
 
 Statuses are `pending`, `leased`, `calling`, `succeeded`, `failed`, and `needs_reconciliation`. Success exposes a validated `{title, description}` suggestion using the existing item limits and Unicode/NUL rules. **No worker writes to `items`.** Saving requires the existing owner-scoped PATCH endpoint. The source timestamp is advisory: PATCH still has no atomic version/precondition protection, so clients must handle stale suggestions explicitly.
+
+### Daily limit
+
+`AI_OWNER_DAILY_LIMIT` (20) and `AI_GLOBAL_DAILY_LIMIT` (500) cap the rewrites **accepted** in any rolling 24 hours, per account and in total. `Retry-After` is the number of seconds until a place frees. A replayed key counts once; a refused request counts nothing; an accepted job counts even if it later fails. Deleting an account does not lower the total.
+
+The limit counts accepted jobs, not provider calls. A job can wait up to `AI_QUEUE_TIMEOUT_SECONDS` before its call, so after a worker outage one 24-hour span can hold up to twice the global limit in calls. Set a shorter queue timeout and a spending limit at the provider. The dispatcher deletes usage rows after 30 days. Both settings are read from the API process environment; `compose.ai.yaml` does not pass them, so it uses the defaults.
+
+The worker and dispatcher log each stop and each failed provider call as `AI failure: stage=<stage> error=<exception class>`, without the message or traceback.
 
 ### Delivery, recovery, and billing safety
 

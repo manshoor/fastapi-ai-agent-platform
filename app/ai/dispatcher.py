@@ -5,8 +5,9 @@ import logging
 import signal
 
 from app.ai.config import AISettings
+from app.ai.failures import Stage, log_failure
 from app.ai.kafka import close_producer, create_producer, dispatch_once
-from app.ai.processing import maintain_jobs, recover_jobs
+from app.ai.processing import maintain_jobs, prune_usage, recover_jobs
 from app.assistant.memory import purge_tick
 from app.db import create_engine, create_session_factory
 from app.rag import ingestion, outbox
@@ -39,15 +40,18 @@ async def run_dispatcher(settings: AISettings | None = None) -> None:
     producer = None
     # RAG settings add only rag_* fields; the database and Kafka values are shared.
     rag_settings = RAGSettings(**settings.model_dump())
+    stage = Stage.STARTUP
     try:
         producer = await create_producer(settings)
         while not stop.is_set():
             if rag_settings.rag_enabled:
+                stage = Stage.RECOVER_DOCUMENTS
                 await ingestion.recover_documents(
                     session_factory=session_factory,
                     settings=rag_settings,
                     telemetry=telemetry,
                 )
+                stage = Stage.PUBLISH_DOCUMENTS
                 await outbox.dispatch_once(
                     session_factory=session_factory,
                     settings=rag_settings,
@@ -55,19 +59,25 @@ async def run_dispatcher(settings: AISettings | None = None) -> None:
                     telemetry=telemetry,
                     stop=stop,
                 )
+            stage = Stage.RECOVER_JOBS
             await recover_jobs(
                 session_factory=session_factory,
                 settings=settings,
                 telemetry=telemetry,
             )
             # Expired and moved-out memories are never served; this bounds their storage.
+            stage = Stage.PURGE_MEMORIES
             await purge_tick(session_factory)
+            stage = Stage.PRUNE_USAGE
+            await prune_usage(session_factory=session_factory)
+            stage = Stage.MAINTAIN_JOBS
             await maintain_jobs(
                 session_factory=session_factory,
                 settings=settings,
                 telemetry=telemetry,
             )
             # Small batches give shutdown and recovery a bounded turn even under saturation.
+            stage = Stage.PUBLISH
             await dispatch_once(
                 session_factory=session_factory,
                 settings=settings,
@@ -76,12 +86,16 @@ async def run_dispatcher(settings: AISettings | None = None) -> None:
                 batch_size=10,
                 stop=stop,
             )
+            stage = Stage.MAINTAIN_JOBS
             await maintain_jobs(
                 session_factory=session_factory,
                 settings=settings,
                 telemetry=telemetry,
             )
             await wait_for_tick(stop, settings.ai_poll_seconds)
+    except Exception as error:
+        log_failure(stage, error)
+        raise
     finally:
         try:
             if producer is not None:
@@ -98,7 +112,9 @@ def main() -> None:
         asyncio.run(run_dispatcher())
     except KeyboardInterrupt:
         pass
-    except Exception:
+    except Exception as error:
+        # Also covers settings and shutdown failures, which have no stage of their own.
+        log_failure(Stage.PROCESS, error)
         raise SystemExit("AI dispatcher stopped after a dependency failure") from None
 
 

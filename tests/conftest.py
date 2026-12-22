@@ -65,7 +65,7 @@ async def _empty_database(url: URL) -> None:
                     "TRUNCATE TABLE assistant_tool_calls, pending_actions, assistant_turns, "
                     "tickets, bookings, devices, memberships, apartments, buildings, "
                     "rag_connector_runs, rag_queries, rag_outbox, rag_chunks, rag_documents, "
-                    "ai_outbox, ai_jobs, items, invites, refresh_tokens, email_tokens, "
+                    "ai_outbox, ai_jobs, ai_usage, items, invites, refresh_tokens, email_tokens, "
                     "email_outbox, users CASCADE"
                 )
             )

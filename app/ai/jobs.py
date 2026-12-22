@@ -3,16 +3,19 @@
 import hashlib
 import json
 from datetime import datetime, timedelta
+from math import ceil
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.config import AISettings
 from app.ai.contracts import TERMINAL_STATES, JobResponse, RewriteRequest, RewriteSuggestion
-from app.models import AIAdmission, AIJob, AIOutbox, Item
+from app.models import AIAdmission, AIJob, AIOutbox, AIUsage, Item
 from app.telemetry import Telemetry
+
+USAGE_WINDOW = timedelta(hours=24)
 
 
 def job_response(job: AIJob, now: datetime) -> JobResponse:
@@ -43,6 +46,26 @@ def _fingerprint(item_id: UUID, payload: RewriteRequest) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def _seconds_until_free(
+    session: AsyncSession, limit: int, *scope: ColumnElement[bool]
+) -> int | None:
+    """None while the window has room, else the seconds until it has.
+
+    With `limit` or more rows, a place frees when the limit-th newest row leaves the window.
+    """
+    now = await session.scalar(select(func.clock_timestamp()))
+    blocking = await session.scalar(
+        select(AIUsage.created_at)
+        .where(AIUsage.created_at > now - USAGE_WINDOW, *scope)
+        .order_by(AIUsage.created_at.desc())
+        .offset(limit - 1)
+        .limit(1)
+    )
+    if blocking is None:
+        return None
+    return max(1, ceil((blocking + USAGE_WINDOW - now).total_seconds()))
 
 
 async def submit_job(
@@ -100,6 +123,19 @@ async def submit_job(
     if owner_count >= settings.ai_owner_limit:
         await session.rollback()
         raise HTTPException(429, "Rewrite owner limit reached", headers={"Retry-After": "5"})
+    # The admission lock is held, so no other submission can add usage until this one ends.
+    wait = await _seconds_until_free(session, settings.ai_global_daily_limit)
+    if wait is not None:
+        await session.rollback()
+        raise HTTPException(
+            503, "Daily rewrite capacity reached", headers={"Retry-After": str(wait)}
+        )
+    wait = await _seconds_until_free(
+        session, settings.ai_owner_daily_limit, AIUsage.owner_id == owner_id
+    )
+    if wait is not None:
+        await session.rollback()
+        raise HTTPException(429, "Daily rewrite limit reached", headers={"Retry-After": str(wait)})
     row = (
         await session.execute(
             select(Item, func.clock_timestamp()).where(
@@ -134,6 +170,9 @@ async def submit_job(
     session.add(job)
     await session.flush()
     session.add(AIOutbox(job_id=job_id, event_kind="requested", attempt=1, available_at=now))
+    await session.flush()
+    # After the job: a deleted account then fails on the job's foreign key first.
+    session.add(AIUsage(owner_id=owner_id, created_at=now))
     await session.flush()
     response = job_response(job, now)
     await session.commit()
