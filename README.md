@@ -319,7 +319,7 @@ The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
 - `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
-- `publish` (`main` pushes only) needs `lint`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
+- `publish` (`main` pushes only) needs `lint`, `audit`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
 
 A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The script compresses the layers again on every run, so a re-run on an updated runner (another skopeo or compression library) can give other layer digests and be refused the same way. The fix in both cases is a new commit on `main`, which publishes normally.
 
@@ -338,6 +338,19 @@ To run local images with Compose, set `APP_IMAGE` and `POSTGRES_IMAGE`. The over
 ```bash
 docker compose -f compose.yaml -f compose.image.yaml up -d --wait api
 ```
+
+## Dependency audit
+
+The `audit` CI job fails on a known vulnerability in a locked runtime package, meaning what the runtime image installs (`uv export --no-dev`). `scripts/audit_dependencies.py` asks the public [OSV database](https://osv.dev) about each name and version. It does not check dev packages, base images or Debian packages. Run it the same way locally:
+
+```bash
+uv export --locked --no-dev --no-emit-project --no-hashes --output-file /tmp/runtime.txt
+uv run --locked python scripts/audit_dependencies.py /tmp/runtime.txt
+```
+
+- **Findings.** Upgrade the package. If there is no fixed release, check whether our code reaches the flaw, then add an `[[ignore]]` entry to `.github/audit-ignore.toml` with `id`, `package`, `reason` and `review_by`. The entry counts through `review_by`; the job fails again the next day. An OSV entry and its aliases can have separate IDs; list each one the job prints.
+- **OSV outage.** The script tries four times, then exits 2 and the job fails. `publish` needs the job, so nothing is published until you re-run it. There is no switch to skip it.
+- **New advisories** can turn the job red on a commit that changed no dependency. It runs only on pushes, pull requests and manual runs, not on a schedule.
 
 ## GitOps demo
 
