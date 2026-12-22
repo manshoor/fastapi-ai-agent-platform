@@ -288,7 +288,7 @@ def test_a_failed_first_install_is_taken_off_the_internet(dirs, failing):
 @pytest.mark.parametrize("command, commit", [("deploy", NEW), ("rollback", FLOOR)])
 def test_the_edge_is_down_until_the_new_app_passes_the_probe(dirs, command, commit):
     installed(dirs)
-    server = Server()
+    server = Server(head=commit)
     assert act(dirs, server, command, commit) == 0
     order = ["stop edge", "no-deps api", "exec -T api python", "--no-deps edge"]
     positions = [server.index(needle) for needle in order]
@@ -369,7 +369,7 @@ def test_deploying_an_older_commit_is_refused(dirs):
 
 def test_rollback_moves_only_the_app(dirs):
     installed(dirs, NEW)
-    server = Server(head=NEW)
+    server = Server(head=OLD)
     assert act(dirs, server, "rollback", OLD) == 0
     saved = release(dirs[1])
     assert saved["APP_COMMIT"] == OLD
@@ -383,7 +383,7 @@ def test_rollback_to_an_app_without_the_protections_stops_nothing(dirs):
     installed(dirs, NEW)
     before = release(dirs[1])
     # An older app writes no usage rows and has no daily limit: release-check says so.
-    server = Server(failing="release-check")
+    server = Server(head=OLD, failing="release-check")
     assert act(dirs, server, "rollback", OLD) != 0
     checked = server.environments[server.index("run --rm --no-deps release-check")]
     assert f"APP_COMMIT={OLD}" in checked
@@ -391,9 +391,18 @@ def test_rollback_to_an_app_without_the_protections_stops_nothing(dirs):
     assert release(dirs[1]) == before
 
 
+@pytest.mark.parametrize("head, dirty", [(NEW, ""), (OLD, " M compose.prod.yaml\n")])
+def test_rollback_needs_a_clean_checkout_of_its_commit(dirs, head, dirty):
+    installed(dirs, NEW)
+    server = Server(head=head)
+    server.dirty = dirty
+    assert act(dirs, server, "rollback", OLD) != 0
+    assert not server.ran("imagetools") and not server.ran(" stop ")
+
+
 def test_a_failed_rollback_returns_to_the_newer_app(dirs):
     installed(dirs, NEW)
-    assert act(dirs, Server(failing="prod_smoke.py"), "rollback", OLD) != 0
+    assert act(dirs, Server(head=OLD, failing="prod_smoke.py"), "rollback", OLD) != 0
     assert release(dirs[1])["APP_COMMIT"] == NEW
 
 

@@ -11,7 +11,7 @@ deploy    needs a clean checkout of the commit, so the Compose file matches the 
           A failure before the migration changes nothing. After it, the previous app is
           started again. If that fails too, or there is none, the site is taken offline.
 
-rollback  moves only the app. The database and its schema are never moved back.
+rollback  needs a clean checkout of its commit too, and moves only the app. The database and\n          its schema are never moved back.
 
 <state>/release.env records what runs; `migrate` is pinned apart from the app, so after a
 rollback it stays ahead. Nothing is built here and no registry or GitHub login is needed.
@@ -461,6 +461,7 @@ class _Deployer:
 
     def rollback(self, commit: str) -> None:
         self._check_commit(commit)
+        self._check_checkout(commit)
         self._check_host()
         running = _read_release(self.current)
         if not running:
