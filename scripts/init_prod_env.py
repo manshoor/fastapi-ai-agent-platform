@@ -26,6 +26,8 @@ PRIVATE_DIR = 0o700
 PUBLIC_DIR = 0o755
 PRIVATE_FILE = 0o600
 PUBLIC_FILE = 0o644
+SECRET_FILES = ("prod.env", "openai.env", "mail.env")
+PROD_ENV_KEYS = ("DOMAIN", "PROD_CONFIG_DIR", "PROD_STATE_DIR", "POSTGRES_PASSWORD", "JWT_SECRET")
 LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 DOMAIN = re.compile(rf"({LABEL}\.)+[a-z]{{2,63}}")
 # State folders and their modes. nginx's unprivileged worker reads acme and edge.
@@ -40,7 +42,19 @@ OPENAI_TEMPLATE = """\
 # OPENAI_API_KEY=<the key made for this app>
 """
 MAIL_TEMPLATE = """\
-# Read only by the mailer, exactly as typed: no quotes. Add the SMTP settings here.
+# Read only by the mailer, exactly as typed: no quotes. Remove the `# ` of each line you
+# set. Required: SMTP_HOST and SMTP_FROM.
+# SMTP_HOST=
+# SMTP_FROM=
+# SMTP_PORT=587
+# SMTP_SECURITY=starttls (or tls)
+# Both or neither:
+# SMTP_USERNAME=
+# SMTP_PASSWORD=
+# Optional:
+# SMTP_TIMEOUT_SECONDS=10
+# EMAIL_LINK_BASE_URL= (an https:// address of your client)
+# MAIL_POLL_SECONDS=2
 """
 
 
@@ -75,20 +89,21 @@ def _write_new(path: Path, content: str, mode: int = PRIVATE_FILE) -> None:
 
 
 def _placeholder_cert(tls: Path, domain: str) -> None:
-    """A one-day self-signed certificate, only when there is none yet."""
-    certificate, key = tls / "fullchain.pem", tls / "privkey.pem"
-    if certificate.exists() or key.exists():
+    """A one-day self-signed certificate and its key in one file, unless there is one."""
+    target = tls / "edge.pem"
+    if target.exists():
         return
     with tempfile.TemporaryDirectory(dir=tls) as scratch:
-        new_certificate, new_key = Path(scratch, "fullchain.pem"), Path(scratch, "privkey.pem")
+        certificate, key = Path(scratch, "certificate.pem"), Path(scratch, "key.pem")
         command = ["openssl", "req", "-x509", "-nodes", "-days", "1"]
         command += ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
         command += ["-subj", "/CN=placeholder", "-addext", f"subjectAltName=DNS:{domain}"]
-        command += ["-keyout", str(new_key), "-out", str(new_certificate)]
+        command += ["-keyout", str(key), "-out", str(certificate)]
         subprocess.run(command, check=True, capture_output=True)
-        new_key.chmod(PRIVATE_FILE)
-        new_key.replace(key)
-        new_certificate.replace(certificate)
+        combined = Path(scratch, "edge.pem")
+        combined.touch(mode=PRIVATE_FILE)
+        combined.write_bytes(certificate.read_bytes() + key.read_bytes())
+        combined.replace(target)
 
 
 def _read_env(path: Path) -> dict[str, str]:
@@ -97,12 +112,54 @@ def _read_env(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
 
 
+def unknown_mail_names(text: str) -> list[str]:
+    """SMTP_* and MAIL_* lines the mailer would ignore without a word.
+
+    Returns the setting's name, or the line number where the line is not NAME=value: the
+    rest of such a line may be a password, so it is never repeated.
+    """
+    known = set(re.findall(r"^# ([A-Z_]+)=", MAIL_TEMPLATE, re.MULTILINE))
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith(("SMTP_", "MAIL_")):
+            continue
+        name, equals, _ = line.partition("=")
+        if not equals or not re.fullmatch(r"[A-Z0-9_]+", name.strip()):
+            found.append(f"line {number}")
+        elif name not in known:
+            found.append(name.strip())
+    return found
+
+
+def _check_existing(config: Path, domain: str) -> None:
+    """Refuse what an earlier run or a hand edit left unsafe, before writing anything."""
+    for name in SECRET_FILES:
+        path = config / name
+        if path.exists() and (mode := stat.S_IMODE(path.stat().st_mode)) != PRIVATE_FILE:
+            raise ValueError(f"{path} has mode {mode:o}, must be 600")
+
+    path = config / "prod.env"
+    if not path.exists():
+        return
+    saved = _read_env(path)
+    if missing := [key for key in PROD_ENV_KEYS if not saved.get(key)]:
+        raise ValueError(
+            f"{path} has no {', '.join(missing)}: put the old values back. "
+            "Remove it only if nothing was ever deployed: new secrets do not open an old database."
+        )
+    if saved["DOMAIN"] != domain:
+        raise ValueError(
+            f"{path} is for {saved['DOMAIN']}, not {domain}: this script does not change domains."
+        )
+
+
 def initialize(config: Path, state: Path, domain: str) -> None:
     # Checked before anything is created: it goes into the nginx config.
     if not DOMAIN.fullmatch(domain):
         raise ValueError("the domain must be a full lowercase host name, such as api.example.com")
 
     _make_dir(config, PRIVATE_DIR)
+    _check_existing(config, domain)
     env = [
         "# Written by scripts/init_prod_env.py. Secrets: never copy them off the server.",
         f"DOMAIN={domain}",
@@ -115,7 +172,7 @@ def initialize(config: Path, state: Path, domain: str) -> None:
     _write_new(config / "openai.env", OPENAI_TEMPLATE)
     _write_new(config / "mail.env", MAIL_TEMPLATE)
 
-    # An existing prod.env wins over the arguments.
+    # An existing prod.env wins over --state-dir.
     saved = _read_env(config / "prod.env")
     domain, state = saved["DOMAIN"], Path(saved["PROD_STATE_DIR"])
     _make_dir(state, PUBLIC_DIR)
@@ -123,6 +180,9 @@ def initialize(config: Path, state: Path, domain: str) -> None:
         _make_dir(state / name, mode)
     _write_new(state / "edge" / "server_name.conf", f"server_name {domain};\n", PUBLIC_FILE)
     _placeholder_cert(state / "tls", domain)
+
+    if unknown := unknown_mail_names((config / "mail.env").read_text()):
+        raise ValueError(f"mail.env has unknown settings: {', '.join(unknown)}")
 
 
 def main() -> None:
@@ -135,7 +195,9 @@ def main() -> None:
         initialize(args.config_dir, args.state_dir, args.domain)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    print(f"Ready: {args.config_dir} and {args.state_dir}. Existing files were left unchanged.")
+    print(
+        f"Ready: {args.config_dir} and {args.state_dir}. Existing config files were left unchanged."
+    )
     print(f"Now add the OpenAI key to {args.config_dir}/openai.env and SMTP to mail.env.")
 
 
