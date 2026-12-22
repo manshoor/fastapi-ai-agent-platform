@@ -38,10 +38,18 @@ RETENTION = timedelta(days=7)
 PURGE_EVERY_SECONDS = 3600
 PURGE_BATCH = 1000
 
-# Kind -> subject, what the code does, link path.
+# Kind -> subject, what to do with the code, link path.
 MAIL_TEXT = {
-    EmailKind.VERIFY: ("Verify your email", "verify your email address", "verify-email"),
-    EmailKind.RESET: ("Reset your password", "set a new password", "reset-password"),
+    EmailKind.VERIFY: (
+        "Verify your email",
+        "Sign in, then use this code to verify your email address",
+        "verify-email",
+    ),
+    EmailKind.RESET: (
+        "Reset your password",
+        "Use this code to set a new password",
+        "reset-password",
+    ),
 }
 
 
@@ -116,10 +124,10 @@ async def _settle(session_factory: SessionFactory, claim: Claim, **values) -> No
 
 
 def _body(settings: MailSettings, kind: EmailKind, code: str) -> str:
-    _, purpose, path = MAIL_TEXT[kind]
+    _, action, path = MAIL_TEXT[kind]
     hours, remainder = divmod(int(CODE_LIFETIMES[kind].total_seconds()), 3600)
     lifetime = f"{hours} hours" if hours else f"{remainder // 60} minutes"
-    lines = [f"Use this code to {purpose}. It expires in {lifetime}.", "", f"Code: {code}"]
+    lines = [f"{action}. It expires in {lifetime}.", "", f"Code: {code}"]
 
     # The code goes after "#", which browsers never send to the server or its logs.
     if settings.email_link_base_url is not None:

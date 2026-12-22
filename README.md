@@ -121,7 +121,7 @@ unset TOKEN PASSWORD
 | `POST /api/v1/auth/password/forgot` | 202 | JSON `email`; same answer for every address. |
 | `POST /api/v1/auth/password/reset` | 204 | JSON `code`, `new_password`; 400 for a bad code. |
 | `POST /api/v1/auth/email/resend` | 202 | JSON `email`; same answer for every address. |
-| `POST /api/v1/auth/email/verify` | 204 | JSON `code`; 400 for a bad code. |
+| `POST /api/v1/auth/email/verify` | 204 | Bearer token, JSON `code`; 400 for a bad code or another account's code. |
 | `DELETE /api/v1/auth/me` | 204 | Bearer token, JSON `password`; deletes the account and its data. 403 wrong password. |
 | `POST /api/v1/items` | 201 | JSON `title`, optional `description` (default `""`). `409 {"detail":"Item limit reached"}` at `ITEM_OWNER_LIMIT`. |
 | `GET /api/v1/items/{item_id}` | 200 | Owner-scoped detail; may use cache. |
@@ -180,7 +180,8 @@ docker compose run --rm api python -m app.admin invite revoke INVITE_ID
 
 Mail is sent by a separate process, `python -m app.mail.worker`. The API only writes an `email_outbox` row (account and kind); the mailer creates the code while sending and stores its hash. Normal Compose runs no mailer.
 
-- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Default `false`.
+- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
+- The user must be signed in to submit a verification code, and the code must be theirs. Otherwise someone could register another person's address and have that person's click verify the account. A password reset needs no sign-in.
 - A verification code lasts 24 hours, a reset code 30 minutes. Each works once, and a newer code of the same kind replaces it. An account gets at most 3 mails an hour.
 - A reset revokes every login, verifies the email and clears the account's password failures. A password change voids outstanding reset codes.
 - `forgot` and `resend` answer before looking the address up. A restart or a burst can drop a request; ask again.
@@ -192,7 +193,7 @@ Mail is sent by a separate process, `python -m app.mail.worker`. The API only wr
 | `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither. |
 | `SMTP_TIMEOUT_SECONDS` | 10; at most 30. |
-| `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code. |
+| `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
 | `MAIL_POLL_SECONDS` | 2. |
 
 The mailer also needs the database settings (`DB_POOL_SIZE` defaults to 2).

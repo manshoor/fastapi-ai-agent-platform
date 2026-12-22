@@ -8,6 +8,7 @@ and the user asks again.
 import asyncio
 import logging
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select, update
@@ -19,12 +20,13 @@ from app.db import get_session
 from app.mail.codes import EmailKind, code_owner, queue_email, spend_code, void_codes
 from app.models import User
 from app.schemas import AcceptedResponse, CodeRequest, EmailRequest, ResetRequest
-from app.security import PasswordService, lock_user
+from app.security import PasswordService, get_current_user_id, hold_user, lock_user
 from app.throttle import FailureKind, clear_failures
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 Session = Annotated[AsyncSession, Depends(get_session)]
+Owner = Annotated[UUID, Depends(get_current_user_id)]
 
 ACCEPTED_DETAIL = "If the account exists, an email is on its way"
 INVALID_CODE = "Invalid or expired code"
@@ -84,16 +86,19 @@ async def resend_verification(
     return _accept(request, background, payload, EmailKind.VERIFY)
 
 
+# Signed in: a mail click alone must not verify an account someone else registered with
+# this address and holds the password for.
 @router.post("/email/verify", status_code=status.HTTP_204_NO_CONTENT)
-async def verify_email(payload: CodeRequest, session: Session) -> Response:
-    user_id = await code_owner(session, payload.code, EmailKind.VERIFY)
-    if user_id is None or await lock_user(session, user_id) is None:
+async def verify_email(payload: CodeRequest, owner_id: Owner, session: Session) -> Response:
+    await hold_user(session, owner_id)
+    # Another account's code is refused like an unknown one, and stays unspent.
+    if await code_owner(session, payload.code, EmailKind.VERIFY) != owner_id:
         raise _invalid_code()
     if not await spend_code(session, payload.code, EmailKind.VERIFY):
         raise _invalid_code()
     await session.execute(
         update(User)
-        .where(User.id == user_id, User.email_verified_at.is_(None))
+        .where(User.id == owner_id, User.email_verified_at.is_(None))
         .values(email_verified_at=func.clock_timestamp())
     )
     await session.commit()

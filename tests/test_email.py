@@ -88,8 +88,10 @@ async def reset(client: httpx.AsyncClient, code: str, password: str = NEW_PASSWO
     )
 
 
-async def verify(client: httpx.AsyncClient, code: str):
-    return await client.post("/api/v1/auth/email/verify", json={"code": code})
+async def verify(client: httpx.AsyncClient, owner: dict, code: str):
+    return await client.post(
+        "/api/v1/auth/email/verify", headers=owner["headers"], json={"code": code}
+    )
 
 
 async def reset_code(app, client, outbox: list, email: str) -> str:
@@ -127,12 +129,12 @@ async def test_rewrites_need_a_verified_email(app, client, account, item, outbox
 
     assert await deliver(app) == 1
     assert outbox[0]["To"] == owner["email"]
-    assert (await verify(client, code_in(outbox[0]))).status_code == 204
+    assert (await verify(client, owner, code_in(outbox[0]))).status_code == 204
     assert (await rewrite(client, owner, created)).status_code == 202
 
 
 async def test_a_code_is_stored_only_as_a_hash_and_works_once(app, client, account, outbox):
-    await account()
+    owner = await account()
     await deliver(app)
     code = code_in(outbox[0])
 
@@ -140,8 +142,8 @@ async def test_a_code_is_stored_only_as_a_hash_and_works_once(app, client, accou
     assert [row.code_hash for row in stored] == [hashlib.sha256(code.encode()).hexdigest()]
     assert code not in str(await query(app, "SELECT * FROM email_outbox"))
 
-    assert (await verify(client, code)).status_code == 204
-    again = await verify(client, code)
+    assert (await verify(client, owner, code)).status_code == 204
+    again = await verify(client, owner, code)
     assert again.status_code == 400
     assert again.json() == INVALID_CODE
 
@@ -151,11 +153,51 @@ async def test_expired_unknown_and_wrong_kind_codes_are_refused(app, client, acc
     await deliver(app)
     verify_code = code_in(outbox[0])
     assert (await reset(client, verify_code)).status_code == 400
-    assert (await verify(client, "unknown-code")).status_code == 400
+    assert (await verify(client, owner, "unknown-code")).status_code == 400
 
     await query(app, "UPDATE email_tokens SET expires_at = clock_timestamp() - interval '1 second'")
-    assert (await verify(client, verify_code)).status_code == 400
+    assert (await verify(client, owner, verify_code)).status_code == 400
     assert (await login(client, owner["email"])).status_code == 200
+
+
+async def test_verification_needs_sign_in(app, client, account, outbox):
+    await account()
+    await deliver(app)
+
+    refused = await client.post("/api/v1/auth/email/verify", json={"code": code_in(outbox[0])})
+
+    assert refused.status_code == 401
+    rows = await query(app, "SELECT used_at FROM email_tokens")
+    assert [row.used_at for row in rows] == [None]
+
+
+async def test_another_accounts_code_is_refused_and_not_spent(app, client, account, outbox):
+    owner, other = await account(), await account()
+    await deliver(app)
+    code = next(code_in(m) for m in outbox if m["To"] == owner["email"])
+
+    foreign = await verify(client, other, code)
+    unknown = await verify(client, other, "unknown-code")
+
+    assert (foreign.status_code, foreign.content) == (unknown.status_code, unknown.content)
+    assert foreign.status_code == 400 and foreign.json() == INVALID_CODE
+    rows = await query(app, "SELECT email_verified_at FROM users")
+    assert [row.email_verified_at for row in rows] == [None, None]
+    assert (await verify(client, owner, code)).status_code == 204
+
+
+async def test_the_mail_says_to_sign_in_first(app, account, outbox):
+    await account()
+    await deliver(app)
+
+    assert "Sign in, then use this code to verify" in outbox[0].get_content()
+
+
+async def test_rewrites_need_no_verification_when_the_setting_is_off(app, client, account, item):
+    app.state.settings.auth_email_verification_required = False
+    owner = await account()
+
+    assert (await rewrite(client, owner, await item(owner))).status_code == 202
 
 
 # Forgot and resend
@@ -201,7 +243,7 @@ async def test_known_and_unknown_emails_get_the_same_answer_with_no_database_wor
 async def test_resend_queues_nothing_for_unknown_or_verified_accounts(app, client, account, outbox):
     owner = await account()
     await deliver(app)
-    await verify(client, code_in(outbox[0]))
+    await verify(client, owner, code_in(outbox[0]))
 
     for email in (owner["email"], "nobody@example.com"):
         assert (await resend(client, email)).status_code == 202
