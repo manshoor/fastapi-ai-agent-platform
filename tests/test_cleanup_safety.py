@@ -40,6 +40,7 @@ def cleanup_boundaries(monkeypatch):
     monkeypatch.setattr(app.main, "create_app", intercept_create_app)
     monkeypatch.setattr(app.main, "create_engine", forbidden("database engine"))
     monkeypatch.setattr(app.main.Redis, "from_url", forbidden("Redis client"))
+    monkeypatch.setattr(conftest, "create_async_engine", forbidden("cleanup engine"))
     monkeypatch.setattr(conftest, "LifespanManager", forbidden("lifespan"))
     return touched
 
