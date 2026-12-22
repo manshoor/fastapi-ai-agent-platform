@@ -447,7 +447,7 @@ Statuses are `pending`, `leased`, `calling`, `succeeded`, `failed`, and `needs_r
 
 The limit counts accepted jobs, not provider calls. A job can wait up to `AI_QUEUE_TIMEOUT_SECONDS` before its call, so after a worker outage one 24-hour span can hold up to twice the global limit in calls. Set a shorter queue timeout and a spending limit at the provider. The dispatcher deletes usage rows after 30 days. Both settings are read from the API process environment; `compose.ai.yaml` does not pass them, so it uses the defaults.
 
-The worker and dispatcher log each stop and each failed provider call as `AI failure: stage=<stage> error=<exception class>`, without the message or traceback.
+The worker and dispatcher log each stop and each failed provider call as `AI failure: stage=<stage> error=<exception class>`, without the message or traceback. A failed close adds a `stage=close` line; it does not replace the first error, and a stop with only a failed close exits non-zero.
 
 ### Delivery, recovery, and billing safety
 

@@ -10,8 +10,8 @@ from aiokafka.errors import KafkaError
 
 from app.ai.config import AISettings
 from app.ai.dispatcher import install_stop_signals, wait_for_tick
-from app.ai.failures import Stage, log_failure
-from app.ai.kafka import close_producer, create_producer, handle_record
+from app.ai.failures import Stage, close_after, log_failure
+from app.ai.kafka import close_consumer, close_producer, create_producer, handle_record
 from app.ai.processing import HandleResult, ProviderFactory, SessionFactory
 from app.ai.provider import OpenAIRewriter
 from app.db import create_engine, create_session_factory
@@ -194,6 +194,7 @@ async def run_worker(settings: AISettings | None = None) -> None:
     processor = None
     shared_provider = None
     stage = Stage.STARTUP
+    failure = None
     try:
         shared_provider = OpenAIRewriter(settings, telemetry)
         producer = await create_producer(settings)
@@ -232,6 +233,7 @@ async def run_worker(settings: AISettings | None = None) -> None:
         stage = Stage.CONSUME
         await consume(consumer=consumer, processor=processor, stop=stop)
     except Exception as error:
+        failure = error
         log_failure(stage, error)
         raise
     finally:
@@ -242,17 +244,17 @@ async def run_worker(settings: AISettings | None = None) -> None:
         finally:
             try:
                 if consumer is not None:
-                    async with asyncio.timeout(10):
-                        await consumer.stop()
+                    await close_after(failure, close_consumer(consumer))
             finally:
                 try:
                     if producer is not None:
-                        await close_producer(producer)
+                        await close_after(failure, close_producer(producer))
                 finally:
                     try:
                         if shared_provider is not None:
-                            async with asyncio.timeout(5):
-                                await shared_provider.aclose()
+                            await close_after(
+                                failure, asyncio.wait_for(shared_provider.aclose(), 5)
+                            )
                     finally:
                         await engine.dispose()
                         await asyncio.to_thread(telemetry.shutdown)
