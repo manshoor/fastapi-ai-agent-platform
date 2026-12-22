@@ -143,9 +143,10 @@ All item routes require `Authorization: Bearer <access_token>`. Ownership comes 
 
 JWTs use HS256 with a generated secret decoded from hex (at least 32 bytes), a fixed algorithm allowlist, canonical UUID subject, and required/verified `sub`, `iat`, `exp`, `iss`, and `aud` claims. Default lifetime is 900 seconds. Authorization is stateless: valid tokens resolve an owner UUID without an account lookup, including on cache hits.
 
-- Login also returns a refresh token (`AUTH_REFRESH_TOKEN_TTL_SECONDS`, 30 days, counted from login and not extended). Each refresh token works once; using it again revokes that login. Only hashes are stored.
+- Login also returns a refresh token (`AUTH_REFRESH_TOKEN_TTL_SECONDS`, 30 days, counted from login and not extended). Each refresh token works once; using it again ends that login, and so does signing out with an old one. Parallel refreshes with one token count as reuse: one succeeds and the login ends. A login is one row, so refreshing never grows the database. An account has at most 50 logins; a further one signs the oldest out. Only hashes are stored.
 - Sign-out, password change and account deletion revoke refresh tokens at once. **An access token already issued keeps working until it expires** (at most `AUTH_TOKEN_TTL_SECONDS`): reads still succeed, or return nothing after deletion. Writes with a deleted account's token return 401.
 - A client that loses a refresh response and retries is signed out.
+- Deleting an account clears its address from invites and revokes unused invites bound to it.
 - Wrong passwords at password change and account deletion count against the same limit as login.
 - After deletion, a cached item detail can be served for up to `CACHE_TTL_MS` (at most 5 s).
 
@@ -176,7 +177,7 @@ docker compose run --rm api python -m app.admin invite revoke INVITE_ID
 `app/config.py` reads process environment only, with **no implicit dotenv loading**. Compose explicitly supplies its environment. Required application settings are `REDIS_URL`, `JWT_SECRET`, and either `DATABASE_URL` or all of `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`. An explicit `DATABASE_URL` wins and must use `postgresql+asyncpg`. Component-based URL construction safely handles password URL-reserved characters.
 Source selection happens before component-field validation: a nonempty explicit URL ignores all five unused `DB_*` values, even malformed ones. An empty URL falls back to components; an invalid nonempty URL fails rather than falling back.
 
-Normal Compose configures database/user `app`, database host `db`, and Redis database 0. `.env` supplies `POSTGRES_PASSWORD`, `JWT_SECRET`, `API_PORT`, `AUTH_TOKEN_TTL_SECONDS`, `HOST_UID`, `HOST_GID`, and optionally `DATABASE_URL`. Other application tuning settings below require an explicit service environment change; merely adding them to `.env` does not forward them into containers.
+Normal Compose configures database/user `app`, database host `db`, and Redis database 0. `.env` supplies `POSTGRES_PASSWORD`, `JWT_SECRET`, `API_PORT`, `AUTH_TOKEN_TTL_SECONDS`, `AUTH_REGISTRATION_MODE`, `ITEM_OWNER_LIMIT`, `HOST_UID`, `HOST_GID`, and optionally `DATABASE_URL`. Other application tuning settings below require an explicit service environment change; merely adding them to `.env` does not forward them into containers.
 
 | Application setting | Default/bound |
 | --- | --- |

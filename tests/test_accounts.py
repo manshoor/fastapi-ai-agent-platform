@@ -8,6 +8,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import httpx
+import jwt
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import delete, func, select, text, update
@@ -98,38 +99,72 @@ async def uncommitted_delete(app: FastAPI, user_id: str):
 # Refresh tokens
 
 
-async def test_login_returns_a_refresh_token_stored_only_as_a_hash(app, client, account):
+def parts(token: str) -> tuple[str, str]:
+    family, _, secret = token.partition(".")
+    return family, secret
+
+
+async def logins(app: FastAPI) -> list:
+    async with app.state.session_factory() as session:
+        statement = text("SELECT id, token_hash, expires_at FROM refresh_tokens")
+        return list((await session.execute(statement)).all())
+
+
+async def logout(client: httpx.AsyncClient, token: str):
+    return await client.post("/api/v1/auth/logout", json={"refresh_token": token})
+
+
+async def only_login(client: httpx.AsyncClient, app: FastAPI, account) -> tuple[dict, dict]:
+    """An account with exactly one login, and that login's tokens."""
     owner = await account()
-    issued = await tokens_for(client, owner["email"])
+    assert (await logout_all(client, owner)).status_code == 204
+    return owner, await tokens_for(client, owner["email"])
+
+
+async def test_the_token_names_its_login_and_only_a_hash_is_stored(app, client, account, caplog):
+    owner, issued = await only_login(client, app, account)
+    family, secret = parts(issued["refresh_token"])
 
     assert set(issued) == {"access_token", "token_type", "expires_in", "refresh_token"}
-    async with app.state.session_factory() as session:
-        stored = (await session.scalars(text("SELECT token_hash FROM refresh_tokens"))).all()
-    assert hashlib.sha256(issued["refresh_token"].encode()).hexdigest() in stored
-    assert issued["refresh_token"] not in stored
+    assert UUID(hex=family).version == 4 and UUID(hex=family).hex == family
+    (row,) = await logins(app)
+    assert row.id == UUID(hex=family)
+    assert row.token_hash == hashlib.sha256(secret.encode()).hexdigest()
+    claims = jwt.decode(issued["access_token"], options={"verify_signature": False})
+    assert family not in str(claims) and str(row.id) not in str(claims)
+    refused = await refresh(client, f"{family}.{'A' * 43}")
+    assert family not in refused.text
+    assert family not in caplog.text and secret not in caplog.text
 
 
-async def test_refresh_rotates_the_token_without_extending_its_expiry(app, client, account):
-    owner = await account()
-    first = await tokens_for(client, owner["email"])
+async def test_many_refreshes_keep_one_row_and_its_expiry(app, client, account):
+    _, issued = await only_login(client, app, account)
+    (first_row,) = await logins(app)
+    token = issued["refresh_token"]
 
-    response = await refresh(client, first["refresh_token"])
+    for _ in range(20):
+        response = await refresh(client, token)
+        assert response.status_code == 200
+        assert response.json()["refresh_token"] != token
+        token = response.json()["refresh_token"]
 
-    assert response.status_code == 200
-    second = response.json()
-    assert second["refresh_token"] != first["refresh_token"]
-    headers = {"Authorization": f"Bearer {second['access_token']}"}
+    (last_row,) = await logins(app)
+    assert (last_row.id, last_row.expires_at) == (first_row.id, first_row.expires_at)
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
     assert (await client.get("/api/v1/items", headers=headers)).status_code == 200
-    async with app.state.session_factory() as session:
-        expiries = (
-            await session.execute(
-                text(
-                    "SELECT family_id, count(*), count(DISTINCT expires_at) "
-                    "FROM refresh_tokens GROUP BY family_id HAVING count(*) > 1"
-                )
-            )
-        ).all()
-    assert [(row[1], row[2]) for row in expiries] == [(2, 1)]
+
+
+async def test_an_old_token_still_ends_the_login_after_many_rotations(app, client, account):
+    _, issued = await only_login(client, app, account)
+    token = issued["refresh_token"]
+    for _ in range(10):
+        token = (await refresh(client, token)).json()["refresh_token"]
+
+    reused = await refresh(client, issued["refresh_token"])
+
+    assert reused.status_code == 401 and reused.json() == REJECTED
+    assert (await refresh(client, token)).status_code == 401
+    assert await logins(app) == []
 
 
 async def test_reusing_a_refresh_token_revokes_its_family_only(app, client, account):
@@ -152,6 +187,9 @@ async def test_parallel_refresh_has_exactly_one_winner(app, client, account):
     responses = await asyncio.gather(*(refresh(client, issued["refresh_token"]) for _ in range(5)))
 
     assert sorted(response.status_code for response in responses) == [200, 401, 401, 401, 401]
+    # The losers presented a spent secret, which is reuse: the winner's login ends too.
+    winner = next(response for response in responses if response.status_code == 200)
+    assert (await refresh(client, winner.json()["refresh_token"])).status_code == 401
 
 
 async def test_unknown_and_expired_refresh_tokens_are_rejected(app, client, account):
@@ -188,6 +226,81 @@ async def test_logout_all_revokes_every_family(client, account):
 
     for tokens in issued:
         assert (await refresh(client, tokens["refresh_token"])).status_code == 401
+
+
+async def test_logout_with_a_wrong_secret_ends_that_login_only(app, client, account):
+    _, issued = await only_login(client, app, account)
+    family, _ = parts(issued["refresh_token"])
+
+    assert (await logout(client, f"{family}.{'A' * 43}")).status_code == 204
+
+    assert (await refresh(client, issued["refresh_token"])).status_code == 401
+    assert await logins(app) == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "x",
+        "a.b",
+        "0" * 32,
+        "0" * 32 + ".",
+        "." + "A" * 43,
+        "0" * 32 + "." + "A" * 42,
+        "F" * 32 + "." + "A" * 43,
+        "0" * 32 + "." + "A" * 43 + ".more",
+        "0" * 32 + "." + "A" * 42 + "\\ud800",
+        "\\ud800",
+    ],
+)
+async def test_a_malformed_token_is_401_on_refresh_and_204_on_logout(app, client, account, token):
+    await only_login(client, app, account)
+    # Raw JSON, so escapes such as a lone surrogate reach the parser unchanged.
+    body = '{"refresh_token": "' + token + '"}'
+    headers = {"Content-Type": "application/json"}
+
+    refreshed = await client.post("/api/v1/auth/refresh", content=body, headers=headers)
+    signed_out = await client.post("/api/v1/auth/logout", content=body, headers=headers)
+
+    # The schema may refuse the text itself with 422; it is never a 500.
+    assert refreshed.status_code in (401, 422) and signed_out.status_code in (204, 422)
+    if "ud800" not in token:
+        assert (refreshed.status_code, signed_out.status_code) == (401, 204)
+        assert refreshed.json() == REJECTED
+    assert len(await logins(app)) == 1
+
+
+async def test_the_51st_login_removes_the_oldest_and_is_accepted(app, client, account, monkeypatch):
+    async def matches(password: str, password_hash: str) -> bool:
+        return True
+
+    owner, oldest = await only_login(client, app, account)
+    monkeypatch.setattr(app.state.passwords, "verify", matches)
+    for _ in range(49):
+        newest = await tokens_for(client, owner["email"])
+    assert len(await logins(app)) == 50
+
+    newest = await tokens_for(client, owner["email"])
+
+    assert len(await logins(app)) == 50
+    assert (await refresh(client, newest["refresh_token"])).status_code == 200
+    assert (await refresh(client, oldest["refresh_token"])).status_code == 401
+
+
+async def test_parallel_logins_never_pass_the_login_limit(app, client, account, monkeypatch):
+    from app import tokens
+
+    async def matches(password: str, password_hash: str) -> bool:
+        return True
+
+    owner, _ = await only_login(client, app, account)
+    monkeypatch.setattr(app.state.passwords, "verify", matches)
+    monkeypatch.setattr(tokens, "MAX_LIVE_LOGINS", 3)
+
+    responses = await asyncio.gather(*(login(client, owner["email"]) for _ in range(8)))
+
+    assert [response.status_code for response in responses] == [200] * 8
+    assert len(await logins(app)) == 3
 
 
 # Password change and account deletion
@@ -316,15 +429,15 @@ async def test_a_revocation_waits_for_a_refresh_in_flight(
     owner = await account()
     issued = await tokens_for(client, owner["email"])
     paused, release = asyncio.Event(), asyncio.Event()
-    issue = tokens.issue_refresh
+    replace = tokens._replace_secret
 
-    async def paused_issue(*args, **kwargs):
-        value = await issue(*args, **kwargs)
+    async def paused_replace(*args, **kwargs):
+        value = await replace(*args, **kwargs)
         paused.set()
         await release.wait()
         return value
 
-    monkeypatch.setattr(tokens, "issue_refresh", paused_issue)
+    monkeypatch.setattr(tokens, "_replace_secret", paused_replace)
     rotating = asyncio.create_task(refresh(client, issued["refresh_token"]))
     await asyncio.wait_for(paused.wait(), timeout=5)
     revoking = asyncio.create_task(revoke(client, owner))
@@ -336,7 +449,7 @@ async def test_a_revocation_waits_for_a_refresh_in_flight(
     child = await rotating
     assert child.status_code == 200
     assert (await revoking).status_code == 204
-    monkeypatch.setattr(tokens, "issue_refresh", issue)
+    monkeypatch.setattr(tokens, "_replace_secret", replace)
     assert (await refresh(client, child.json()["refresh_token"])).status_code == 401
 
 
@@ -366,10 +479,8 @@ async def test_login_verified_before_a_revocation_issues_nothing(
 
     assert (await logging_in).status_code == 401
     async with app.state.session_factory() as session:
-        live = await session.scalar(
-            text("SELECT count(*) FROM refresh_tokens WHERE revoked_at IS NULL")
-        )
-    # The account fixture's own login token was revoked too.
+        live = await session.scalar(text("SELECT count(*) FROM refresh_tokens"))
+    # The account fixture's own login is gone too.
     assert live == 0
 
 
@@ -505,6 +616,41 @@ async def test_deleting_the_invited_account_does_not_free_the_invite(app, client
     await remove_user(app, user_id)
 
     assert (await register(client, "again@example.com", code)).status_code == 403
+
+
+async def test_deleting_an_account_removes_its_address_from_invites(app, client):
+    invite_only(app)
+    email = "leaving@example.com"
+    used = await make_invite(app, email=email)
+    spare = await make_invite(app, email=email)
+    unrelated = await make_invite(app, email="staying@example.com")
+    assert (await register(client, email, used)).status_code == 201
+    token = (await login(client, email)).json()["access_token"]
+    owner = {"headers": {"Authorization": f"Bearer {token}"}}
+
+    assert (await delete_account(client, owner)).status_code == 204
+
+    async with app.state.session_factory() as session:
+        statement = text("SELECT email, used_at, revoked_at FROM invites ORDER BY created_at")
+        rows_ = (await session.execute(statement)).all()
+    assert [row.email for row in rows_] == [None, None, "staying@example.com"]
+    # An unbound spare would work for any address, so it is revoked too.
+    assert rows_[1].revoked_at is not None and rows_[2].revoked_at is None
+    assert (await register(client, "anyone@example.com", spare)).status_code == 403
+    assert (await register(client, "staying@example.com", unrelated)).status_code == 201
+
+
+async def test_an_invite_code_with_a_lone_surrogate_is_not_a_500(app, client):
+    invite_only(app)
+    body = (
+        '{"email": "a@example.com", "password": "a-secure-password-123", "invite_code": "x\\ud800"}'
+    )
+
+    response = await client.post(
+        "/api/v1/auth/register", content=body, headers={"Content-Type": "application/json"}
+    )
+
+    assert response.status_code in (403, 422)
 
 
 async def test_admin_creates_lists_and_revokes_invites(app, client, capsys):

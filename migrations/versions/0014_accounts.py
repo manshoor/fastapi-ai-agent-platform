@@ -66,15 +66,10 @@ def upgrade() -> None:
         _id(),
         sa.Column("token_hash", sa.String(64), nullable=False),
         _user_id(),
-        sa.Column("family_id", UUID, nullable=False),
         _due("expires_at"),
-        _time("used_at"),
-        _time("revoked_at"),
         _created(),
-        sa.UniqueConstraint("token_hash", name="uq_refresh_tokens_token_hash"),
     )
     op.create_index("ix_refresh_tokens_user", "refresh_tokens", ["user_id"])
-    op.create_index("ix_refresh_tokens_family", "refresh_tokens", ["family_id"])
     op.create_index("ix_refresh_tokens_expires", "refresh_tokens", ["expires_at"])
 
     op.create_table(
