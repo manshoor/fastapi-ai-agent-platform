@@ -31,6 +31,13 @@ The timers run the scripts saved with the running release, in `/var/lib/fastapi/
 | certificate renewal | 05:00 and 17:00 |
 | status | every 5 minutes |
 
+## How uploads work
+
+A dump stays on the server until the repository lists it. Each run sends every kept dump,
+newest first, even when it cannot make a new one. A snapshot carries the time of its dump,
+so `latest` is the newest data. The alert after 26 hours means that the newest backup off
+the server is older than that.
+
 ## What is not covered
 
 - Up to 24 hours of changes are lost in a restore.
@@ -38,4 +45,5 @@ The timers run the scripts saved with the running release, in `/var/lib/fastapi/
   that no longer works.
 - The count of refused mail starts again when a deploy recreates the mailer.
 - A deleted account stays in the backups for up to 8 weeks.
+- After a rollback to a release from before the backups, the nightly backup fails.
 - `/etc/fastapi` is not backed up: keep its values in a password manager.
