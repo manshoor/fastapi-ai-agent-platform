@@ -65,6 +65,19 @@ def test_secrets_are_private_and_accepted_by_the_app(tmp_path, monkeypatch):
     # The user types these on the server.
     assert values(config / "openai.env") == {}
     assert values(config / "mail.env") == {}
+    template = (config / "mail.env").read_text()
+    for name in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_SECURITY",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "SMTP_TIMEOUT_SECONDS",
+        "EMAIL_LINK_BASE_URL",
+        "MAIL_POLL_SECONDS",
+    ):
+        assert f"# {name}=" in template, name
 
 
 def test_a_second_run_changes_nothing(tmp_path):

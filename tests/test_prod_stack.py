@@ -88,6 +88,16 @@ def test_long_running_limits_fit_the_server():
     assert sum(mib(services()[name]["mem_limit"]) for name in LONG_RUNNING) <= SERVER_MIB
 
 
+def test_database_connections_fit_the_server():
+    pools = [
+        int(env["DB_POOL_SIZE"])
+        for name in services()
+        if "DB_POOL_SIZE" in (env := environment(name))
+    ]
+    # PostgreSQL allows 100: at least 20 stay outside the pools (migrations, backups, admin).
+    assert len(pools) == 4 and sum(pools) <= 80
+
+
 def test_migrations_keep_their_own_image_pin():
     assert "MIGRATE_IMAGE" in services()["migrate"]["image"]
     for name in ("api", "dispatcher", "worker", "mailer", "release-check"):

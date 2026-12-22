@@ -202,8 +202,21 @@ class _Deployer:
         self._check_certificate()
         if not _read_env(self.config / "openai.env").get("OPENAI_API_KEY"):
             raise DeployError("add OPENAI_API_KEY to openai.env")
-        if not _read_env(self.config / "mail.env"):
-            raise DeployError("add the SMTP settings to mail.env")
+        self._check_mail()
+
+    def _check_mail(self) -> None:
+        """A mailer with bad settings only restarts forever: refuse before deploying."""
+        mail = _read_env(self.config / "mail.env")
+        for name in ("SMTP_HOST", "SMTP_FROM"):
+            if not mail.get(name):
+                raise DeployError(f"add {name} to mail.env")
+        if bool(mail.get("SMTP_USERNAME")) != bool(mail.get("SMTP_PASSWORD")):
+            raise DeployError("set both SMTP_USERNAME and SMTP_PASSWORD in mail.env, or neither")
+        if mail.get("SMTP_SECURITY", "starttls") not in ("starttls", "tls"):
+            raise DeployError("SMTP_SECURITY in mail.env must be starttls or tls")
+        link = mail.get("EMAIL_LINK_BASE_URL")
+        if link and not link.startswith("https://"):
+            raise DeployError("EMAIL_LINK_BASE_URL in mail.env must start with https://")
 
     def _check_certificate(self) -> None:
         """The smoke test at the end needs a real certificate: find out before changing."""

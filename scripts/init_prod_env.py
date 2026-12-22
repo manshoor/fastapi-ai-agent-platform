@@ -40,7 +40,19 @@ OPENAI_TEMPLATE = """\
 # OPENAI_API_KEY=<the key made for this app>
 """
 MAIL_TEMPLATE = """\
-# Read only by the mailer, exactly as typed: no quotes. Add the SMTP settings here.
+# Read only by the mailer, exactly as typed: no quotes. Remove the `# ` of each line you
+# set. Required: SMTP_HOST and SMTP_FROM.
+# SMTP_HOST=
+# SMTP_FROM=
+# SMTP_PORT=587
+# SMTP_SECURITY=starttls (or tls)
+# Both or neither:
+# SMTP_USERNAME=
+# SMTP_PASSWORD=
+# Optional:
+# SMTP_TIMEOUT_SECONDS=10
+# EMAIL_LINK_BASE_URL= (an https:// address of your client)
+# MAIL_POLL_SECONDS=2
 """
 
 

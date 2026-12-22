@@ -24,6 +24,7 @@ init = run_path(str(SCRIPTS / "init_prod_env.py"))
 # A straight history: FLOOR, then OLD, then NEW. BELOW is before the floor.
 BELOW, FLOOR, OLD, NEW = ("0" * 40, "1" * 40, "2" * 40, "3" * 40)
 HISTORY = [BELOW, FLOOR, OLD, NEW]
+MAIL = "SMTP_HOST=smtp.example.test\nSMTP_FROM=app@example.test\n"
 APP_SERVICES = {"api", "worker", "dispatcher", "mailer"}
 
 
@@ -119,7 +120,7 @@ def dirs(tmp_path, monkeypatch):
     config, state = tmp_path / "config", tmp_path / "state"
     init["initialize"](config, state, "api.example.test")
     (config / "openai.env").write_text("OPENAI_API_KEY=local-fake\n")
-    (config / "mail.env").write_text("SMTP_HOST=local-fake\n")
+    (config / "mail.env").write_text(MAIL)
     return config, state
 
 
@@ -370,6 +371,34 @@ def test_unfilled_operator_secrets_are_refused(dirs, name):
     server = Server()
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("imagetools")
+
+
+@pytest.mark.parametrize(
+    "content, problem",
+    [
+        ("SMTP_FROM=app@example.test\n", "SMTP_HOST"),
+        ("SMTP_HOST=smtp.example.test\n", "SMTP_FROM"),
+        (MAIL + "SMTP_USERNAME=app\n", "SMTP_PASSWORD"),
+        (MAIL + "SMTP_PASSWORD=local-fake\n", "SMTP_USERNAME"),
+        (MAIL + "SMTP_SECURITY=none\n", "SMTP_SECURITY"),
+        (MAIL + "EMAIL_LINK_BASE_URL=http://app.example.test\n", "EMAIL_LINK_BASE_URL"),
+    ],
+)
+def test_incomplete_mail_settings_are_refused(dirs, capsys, content, problem):
+    (dirs[0] / "mail.env").write_text(content)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("imagetools")
+    errors = capsys.readouterr().err
+    assert problem in errors and "local-fake" not in errors
+
+
+def test_full_mail_settings_are_accepted(dirs):
+    (dirs[0] / "mail.env").write_text(
+        MAIL + "SMTP_USERNAME=app\nSMTP_PASSWORD=local-fake\nSMTP_SECURITY=tls\n"
+        "EMAIL_LINK_BASE_URL=https://app.example.test\n"
+    )
+    assert act(dirs, Server(), "deploy", NEW) == 0
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):
