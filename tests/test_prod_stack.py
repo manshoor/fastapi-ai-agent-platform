@@ -171,7 +171,7 @@ def test_the_edge_adds_back_only_what_nginx_needs():
     body = services()["edge"]
     assert body["cap_drop"] == ["ALL"] and body["read_only"]
     assert body["security_opt"] == ["no-new-privileges:true"]
-    assert sorted(body["cap_add"]) == ["CHOWN", "SETGID", "SETUID"]
+    assert sorted(body["cap_add"]) == ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]
 
 
 def test_secrets_have_no_fixed_values():

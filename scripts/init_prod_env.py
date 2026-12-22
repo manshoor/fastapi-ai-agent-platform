@@ -89,24 +89,21 @@ def _write_new(path: Path, content: str, mode: int = PRIVATE_FILE) -> None:
 
 
 def _placeholder_cert(tls: Path, domain: str) -> None:
-    """A one-day self-signed certificate, unless a complete pair is there."""
-    certificate, key = tls / "fullchain.pem", tls / "privkey.pem"
-    if certificate.exists() and key.exists():
+    """A one-day self-signed certificate and its key in one file, unless there is one."""
+    target = tls / "edge.pem"
+    if target.exists():
         return
-    # Half a pair is useless to nginx. Removed first, so that a stop between the two
-    # renames below cannot pair a new key with an old certificate.
-    certificate.unlink(missing_ok=True)
-    key.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=tls) as scratch:
-        new_certificate, new_key = Path(scratch, "fullchain.pem"), Path(scratch, "privkey.pem")
+        certificate, key = Path(scratch, "certificate.pem"), Path(scratch, "key.pem")
         command = ["openssl", "req", "-x509", "-nodes", "-days", "1"]
         command += ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
         command += ["-subj", "/CN=placeholder", "-addext", f"subjectAltName=DNS:{domain}"]
-        command += ["-keyout", str(new_key), "-out", str(new_certificate)]
+        command += ["-keyout", str(key), "-out", str(certificate)]
         subprocess.run(command, check=True, capture_output=True)
-        new_key.chmod(PRIVATE_FILE)
-        new_key.replace(key)
-        new_certificate.replace(certificate)
+        combined = Path(scratch, "edge.pem")
+        combined.touch(mode=PRIVATE_FILE)
+        combined.write_bytes(certificate.read_bytes() + key.read_bytes())
+        combined.replace(target)
 
 
 def _read_env(path: Path) -> dict[str, str]:

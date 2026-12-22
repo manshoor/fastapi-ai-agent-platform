@@ -686,6 +686,29 @@ def test_recreating_a_store_needs_its_own_flag(dirs, capsys, service):
     assert act(dirs, server, "deploy", NEW, "--recreate-stores") == 0
 
 
+def test_a_certificate_the_server_does_not_trust_is_refused(dirs, capsys):
+    server = Server(failing="openssl verify")
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("imagetools")
+    assert "does not trust" in capsys.readouterr().err
+    checked = server.commands[server.index("openssl verify")]
+    assert checked[-3] == "-untrusted" and checked[-2] == checked[-1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["SMTP_FROM=app", "SMTP_FROM=App <app@example.test>", 'SMTP_FROM="app@example.test"']
+    + ["SMTP_PORT=smtp", "SMTP_PORT=0", "SMTP_PORT=65536", "SMTP_PORT="],
+)
+def test_a_mail_value_the_mailer_would_not_take_is_refused(dirs, capsys, line):
+    (dirs[0] / "mail.env").write_text(f"{MAIL}{line}\n")
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("imagetools")
+    errors = capsys.readouterr().err
+    assert line.partition("=")[0] in errors and "example.test" not in errors
+
+
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):
     installed(dirs)
     for _ in range(7):

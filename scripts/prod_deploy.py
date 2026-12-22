@@ -58,6 +58,7 @@ APP_SERVICES = ("api", "worker", "dispatcher", "mailer")
 STORES = ("db", "redis", "kafka")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
 MIN_ENGINE = (25, 0)
 MIN_COMPOSE = (2, 30)
@@ -289,6 +290,12 @@ class _Deployer:
         for name in ("SMTP_HOST", "SMTP_FROM"):
             if not mail.get(name):
                 raise DeployError(f"add {name} to mail.env")
+        # The same limits as app/mail/config.py. A value is never repeated: see above.
+        if not ADDRESS.fullmatch(mail["SMTP_FROM"]):
+            raise DeployError("SMTP_FROM in mail.env must be a plain address, without quotes")
+        port = mail.get("SMTP_PORT", "587")
+        if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+            raise DeployError("SMTP_PORT in mail.env must be a number from 1 to 65535")
         if bool(mail.get("SMTP_USERNAME")) != bool(mail.get("SMTP_PASSWORD")):
             raise DeployError("set both SMTP_USERNAME and SMTP_PASSWORD in mail.env, or neither")
         if mail.get("SMTP_SECURITY", "starttls") not in ("starttls", "tls"):
@@ -299,13 +306,19 @@ class _Deployer:
 
     def _check_certificate(self) -> None:
         """The smoke test at the end needs a real certificate: find out before changing."""
-        certificate = str(self.state / "tls" / "fullchain.pem")
+        certificate = str(self.state / "tls" / "edge.pem")
         command = ["openssl", "x509", "-noout", "-in", certificate]
         # The issuer first: the one-day placeholder would also fail the expiry check.
         if "placeholder" in self._ok([*command, "-issuer"]):
             raise DeployError("no certificate yet: run scripts/prod_certs.py issue first")
         if self.run([*command, "-checkend", "86400"])[0]:
             raise DeployError("the certificate ends within a day: run scripts/prod_certs.py issue")
+        # Browsers, and the smoke test, refuse a staging or test certificate.
+        if self.run(["openssl", "verify", "-untrusted", certificate, certificate])[0]:
+            raise DeployError(
+                "this server does not trust the certificate (a staging one?): "
+                "run scripts/prod_certs.py issue"
+            )
 
     def _check_commit(self, commit: str) -> None:
         if not self.first_release:

@@ -64,9 +64,10 @@ services:
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    # The master chowns its temp folders and starts the workers as nginx. It owns the key,
-    # and Docker lets a container bind ports 80 and 443 without a capability.
-    cap_add: [CHOWN, SETUID, SETGID]
+    # The master chowns its temp folders and starts the workers as nginx. DAC_OVERRIDE: the
+    # config file comes from a checkout that another user may own with mode 600. Docker lets
+    # a container bind ports 80 and 443 without a capability.
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE]
     mem_limit: 128m
     restart: unless-stopped
     volumes:

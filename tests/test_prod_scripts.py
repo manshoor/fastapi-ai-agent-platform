@@ -126,9 +126,9 @@ def test_an_empty_or_cut_prod_env_is_named(tmp_path, text):
 def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
     _, state = initialize(tmp_path)
     assert (state / "edge" / "server_name.conf").read_text() == f"server_name {DOMAIN};\n"
-    assert mode(state / "tls" / "privkey.pem") == 0o600
+    assert mode(state / "tls" / "edge.pem") == 0o600
     subprocess.run(
-        ["openssl", "x509", "-noout", "-checkend", "3600", "-in", state / "tls" / "fullchain.pem"],
+        ["openssl", "x509", "-noout", "-checkend", "3600", "-in", state / "tls" / "edge.pem"],
         check=True,
         capture_output=True,
     )
@@ -137,24 +137,22 @@ def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
     assert mode(state / "letsencrypt") == 0o700
 
 
-def public_keys(state: Path) -> tuple[bytes, bytes]:
+def public_keys(pem: Path) -> tuple[bytes, bytes]:
     """The public key the certificate names, and the one of the private key."""
-    certificate = ["openssl", "x509", "-noout", "-pubkey", "-in", state / "tls" / "fullchain.pem"]
-    key = ["openssl", "pkey", "-pubout", "-in", state / "tls" / "privkey.pem"]
+    certificate = ["openssl", "x509", "-noout", "-pubkey", "-in", pem]
+    key = ["openssl", "pkey", "-pubout", "-in", pem]
     return tuple(
         subprocess.run(command, check=True, capture_output=True).stdout
         for command in (certificate, key)
     )
 
 
-@pytest.mark.parametrize("lost", ["fullchain.pem", "privkey.pem"])
-def test_a_rerun_repairs_half_a_placeholder(tmp_path, lost):
+def test_the_placeholder_is_one_file_with_its_own_key(tmp_path):
+    """One file, renamed into place: there is never half a pair."""
     _, state = initialize(tmp_path)
-    (state / "tls" / lost).unlink()
-    initialize(tmp_path)
-    certificate, key = public_keys(state)
+    assert [path.name for path in (state / "tls").iterdir()] == ["edge.pem"]
+    certificate, key = public_keys(state / "tls" / "edge.pem")
     assert certificate == key
-    assert mode(state / "tls" / "privkey.pem") == 0o600
 
 
 def test_a_rerun_refuses_an_unknown_mail_setting(tmp_path):
@@ -331,15 +329,21 @@ def install(lineage: Path, target: Path, path: Path | None = None) -> int:
 def installed_and_new(tmp_path: Path) -> tuple[Path, Path]:
     lineage, target = tmp_path / "lineage", tmp_path / "tls"
     pair(lineage, "new")
-    pair(target, "old")
+    pair(tmp_path / "before", "old")
+    target.mkdir()
+    old = tmp_path / "before"
+    (target / "edge.pem").write_bytes(
+        (old / "fullchain.pem").read_bytes() + (old / "privkey.pem").read_bytes()
+    )
     return lineage, target
 
 
-def test_certbot_hook_replaces_both_files(tmp_path):
+def test_certbot_hook_installs_one_file(tmp_path):
     lineage, target = installed_and_new(tmp_path)
     assert install(lineage, target) == 0
-    assert files(target) == {target / path.name: data for path, data in files(lineage).items()}
-    assert mode(target / "privkey.pem") == 0o600
+    combined = (lineage / "fullchain.pem").read_bytes() + (lineage / "privkey.pem").read_bytes()
+    assert files(target) == {target / "edge.pem": combined}
+    assert mode(target / "edge.pem") == 0o600
 
 
 @pytest.mark.parametrize("broken", ["another key", "not a key", "not a certificate", "no key"])
@@ -349,9 +353,9 @@ def test_a_bad_pair_is_refused_and_the_old_one_kept(tmp_path, broken):
         pair(tmp_path / "third", "third")
         (tmp_path / "third" / "privkey.pem").replace(lineage / "privkey.pem")
     elif broken == "not a key":
-        (lineage / "privkey.pem").write_text("cut")
+        (lineage / "privkey.pem").write_text("cut\n")
     elif broken == "not a certificate":
-        (lineage / "fullchain.pem").write_text("cut")
+        (lineage / "fullchain.pem").write_text("cut\n")
     else:
         (lineage / "privkey.pem").unlink()
     before = files(target)
@@ -359,15 +363,15 @@ def test_a_bad_pair_is_refused_and_the_old_one_kept(tmp_path, broken):
     assert files(target) == before
 
 
-def test_an_install_that_fails_half_way_keeps_the_old_pair(tmp_path):
-    """The first rename fails: the second must not run."""
+@pytest.mark.parametrize("tool", ["cat", "mv"])
+def test_an_install_whose_step_fails_keeps_the_old_one(tmp_path, tool):
+    """cat fails after writing everything: only `set -e` stops the rename."""
     lineage, target = installed_and_new(tmp_path)
     shim = tmp_path / "shim"
     shim.mkdir()
-    (shim / "mv").write_text(
-        '#!/bin/sh\ncase "$*" in *fullchain*) exit 1 ;; esac\nexec /bin/mv "$@"\n'
-    )
-    (shim / "mv").chmod(0o755)
+    body = '/bin/cat "$@"\nexit 1\n' if tool == "cat" else "exit 1\n"
+    (shim / tool).write_text(f"#!/bin/sh\n{body}")
+    (shim / tool).chmod(0o755)
     before = files(target)
     assert install(lineage, target, shim) != 0
     assert files(target) == before
