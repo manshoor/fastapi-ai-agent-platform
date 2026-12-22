@@ -1,7 +1,7 @@
 """Run with ``python -m app.mail.worker``.
 
     claim     one due row, SKIP LOCKED -> too old: delete
-                                       -> retry with a newer row of its kind: settle
+                                       -> a newer row of its kind exists: settle
                                        -> lease, attempts + 1, commit
     prepare   lock user -> draft a code that does not work yet, commit
     send      SMTP over TLS in a thread, no transaction open
@@ -127,8 +127,8 @@ async def _claim(session_factory: SessionFactory) -> Claim | Delivery:
             await session.commit()
             return Delivery.HANDLED
 
-        # A retry would void the code in the newer mail: settle it unsent.
-        if row.attempts and await _is_superseded(session, row):
+        # Only the newest mail of a kind is worth sending: settle the older one unsent.
+        if await _is_superseded(session, row):
             logger.info("Mail superseded kind=%s attempts=%d", row.kind, row.attempts)
             row.sent_at = now
             row.lease_token = row.lease_expires_at = None

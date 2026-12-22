@@ -512,6 +512,19 @@ async def test_a_mailer_that_lost_its_lease_settles_nothing(
     assert row.wait <= 0
 
 
+async def test_only_the_newest_of_two_waiting_mails_is_sent(app, client, account, outbox):
+    owner = await account()
+    await deliver(app)
+    await forgot(client, owner["email"])
+    await forgot(client, owner["email"])
+
+    assert await deliver(app) == 2
+
+    assert len(outbox) == 2
+    assert all(row.sent_at is not None for row in await outbox_rows(app))
+    assert (await reset(client, code_in(outbox[-1]))).status_code == 204
+
+
 def waiting_state(slots: int) -> SimpleNamespace:
     """App state for a mail request, with no database behind it."""
 
@@ -1072,3 +1085,16 @@ def test_a_dripping_server_cannot_outlast_the_send_deadline(
             smtp.send(settings, message)
 
     assert time.monotonic() - started < 2.5
+
+
+def test_a_sign_in_failure_names_the_error_class_and_not_the_server_text(tmp_path, monkeypatch):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+    replies = {"AUTH": "535 no account for someone@example.com"}
+
+    with fake_smtp(server_context(cert, key), [], replies) as port:
+        with pytest.raises(smtp.ServerUnavailable) as raised:
+            send_to(port)
+
+    # The mailer logs this string.
+    assert str(raised.value) == "SMTPAuthenticationError"
