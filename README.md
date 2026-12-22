@@ -286,7 +286,7 @@ uv export --locked --no-dev --no-emit-project --no-hashes --output-file /tmp/run
 uv run --locked python scripts/audit_dependencies.py /tmp/runtime.txt
 ```
 
-- **Findings.** Upgrade the package. If there is no fixed release, check whether our code reaches the flaw, then add an `[[ignore]]` entry to `.github/audit-ignore.toml` with `id`, `package`, `reason` and `review_by`. The entry counts through `review_by`; the job fails again the next day. An OSV entry and its aliases can have separate IDs; list each one the job prints.
+- **Findings.** Upgrade the package. If there is no fixed release, check whether our code reaches the flaw, then add an `[[ignore]]` entry to `.github/audit-ignore.toml` with `id`, `package`, `reason` and `review_by`. The entry counts through `review_by`, at most 90 days ahead; the job fails again the next day. An OSV entry and its aliases can have separate IDs; list each one the job prints.
 - **OSV outage.** The script tries four times, then exits 2 and the job fails. `publish` needs the job, so nothing is published until you re-run it. There is no switch to skip it.
 - **New advisories** can turn the job red on a commit that changed no dependency. It runs only on pushes, pull requests and manual runs, not on a schedule.
 

@@ -1,11 +1,12 @@
 """Dependency audit: parsing, ignore entries, review dates and outages. No network."""
 
+import http.client
 import importlib.util
 import io
 import sys
 import tomllib
 import urllib.error
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,45 @@ def test_an_ignore_covers_only_its_package_and_id():
     assert script.open_findings(found, entries(), TODAY) == found
 
 
+@pytest.mark.parametrize(("days", "code"), [(90, 0), (91, 2)], ids=["limit", "too-far"])
+def test_a_review_date_is_at_most_90_days_ahead(tmp_path, days, code):
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("orjson==3.13.0\n")
+    ignores = tmp_path / "ignore.toml"
+    ignores.write_text(ENTRY.replace("2027-01-22", str(TODAY + timedelta(days=days))))
+    assert script.run(requirements, ignores, TODAY, lambda body: {"results": [{}]}) == code
+
+
+class CutOff(io.BytesIO):
+    def read(self, *args):
+        raise http.client.IncompleteRead(b"{")
+
+
+BROKEN_ANSWERS = {
+    "cut-off-body": lambda: CutOff(),
+    "cut-off-json": lambda: io.BytesIO(b'{"results": [{"vu'),
+    "null-vulns": lambda: io.BytesIO(b'{"results": [{"vulns": null}]}'),
+    "null-results": lambda: io.BytesIO(b'{"results": null}'),
+    "null-result": lambda: io.BytesIO(b'{"results": [null]}'),
+    "no-id": lambda: io.BytesIO(b'{"results": [{"vulns": [{}]}]}'),
+    "short": lambda: io.BytesIO(b'{"results": []}'),
+}
+ONE_QUERY = {"queries": [{}]}
+
+
+@pytest.mark.parametrize("broken", BROKEN_ANSWERS.values(), ids=BROKEN_ANSWERS)
+def test_a_broken_answer_is_retried_like_an_outage(broken):
+    calls = []
+
+    def open_url(request, timeout):
+        calls.append(request)
+        return broken()
+
+    with pytest.raises(script.AuditError):
+        script.post_query(ONE_QUERY, open_url, sleep=lambda seconds: None)
+    assert len(calls) == script.ATTEMPTS
+
+
 def test_every_page_of_findings_is_read():
     seen = []
 
@@ -154,7 +194,8 @@ def test_a_short_outage_recovers():
             raise reply
         return reply
 
-    assert script.post_query({}, open_url, sleep=lambda seconds: None) == {"results": []}
+    answer = script.post_query({"queries": []}, open_url, sleep=lambda seconds: None)
+    assert answer == {"results": []}
 
 
 def test_a_refused_request_is_not_retried():

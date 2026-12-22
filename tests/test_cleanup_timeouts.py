@@ -1,5 +1,6 @@
 """The destructive integration fixture must not run on the app's production timeouts."""
 
+import asyncio
 import socket
 import time
 
@@ -7,6 +8,8 @@ import conftest
 import pytest
 from redis.asyncio import Redis
 from redis.asyncio.connection import parse_url
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app.config import Settings
 
@@ -40,3 +43,13 @@ async def test_cleanup_outlasts_a_slow_name_lookup(store: str, settings: Setting
     finally:
         await generator.aclose()
         await checker.aclose()
+
+
+async def test_cleanup_gives_up_on_a_held_lock(app, settings: Settings, monkeypatch):
+    # The app fixture has passed the destination guards before this truncates again.
+    monkeypatch.setattr(conftest, "CLEANUP_STATEMENT_SECONDS", 1, raising=False)
+    async with app.state.engine.connect() as holder:
+        await holder.execute(text("LOCK TABLE items IN ACCESS EXCLUSIVE MODE"))
+        with pytest.raises(DBAPIError, match="statement timeout"):
+            async with asyncio.timeout(8):
+                await conftest._empty_database(settings.sqlalchemy_url)
