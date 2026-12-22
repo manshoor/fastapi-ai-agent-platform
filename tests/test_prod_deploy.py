@@ -883,6 +883,15 @@ def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkey
     assert not server.ran("--force-recreate --no-deps edge") and marker.exists()
 
 
+def test_a_recovery_that_fails_the_smoke_test_closes_the_edge(dirs, monkeypatch):
+    marker = killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server(failing="prod_smoke.py --domain")
+    assert act(dirs, server, "deploy", NEW) != 0
+    edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
+    assert " stop " in edge[-1] and marker.exists()
+
+
 def test_the_marker_lasts_while_the_edge_is_stopped_on_purpose(dirs):
     installed(dirs)
     marker = dirs[1] / "edge.stopped"

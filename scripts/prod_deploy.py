@@ -483,9 +483,9 @@ class _Deployer:
         self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
         # Recreated: a checkout replaces the config file the old container still holds.
         self._up(release, "--force-recreate", "--no-deps", "edge")
-        self.marker.unlink(missing_ok=True)
         script = self.stack.parent / "scripts" / "prod_smoke.py"
         self._ok([sys.executable, str(script), "--domain", self.domain])
+        self.marker.unlink(missing_ok=True)
 
     def _take_offline(self) -> str:
         """Stop the edge and the app; says what happened."""
@@ -569,6 +569,10 @@ class _Deployer:
             self.stack = self._files_of(running.app.commit)
             self._serve(self.current)
         except DeployError as error:
+            # It may have opened the edge before failing: never leave that open.
+            if self.stop.pending:
+                self.stop.ignore()
+            self._stop(self.current, "edge")
             _say(f"The recorded release could not be served: {error}", sys.stderr)
             if self.stop.stopped:
                 raise

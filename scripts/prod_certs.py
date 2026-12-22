@@ -155,7 +155,8 @@ def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
         if args.action != "renew" and stopped.exists():
             print(
                 f"FAIL: a deploy left the edge stopped ({stopped}), so the app behind it was "
-                "not checked: run the deploy or rollback again first",
+                "not checked: run the deploy or rollback again first. If only the certificate "
+                "is at fault, remove that file and run this again",
                 file=sys.stderr,
             )
             return 1
