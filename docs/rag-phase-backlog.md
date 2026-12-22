@@ -1,7 +1,7 @@
 # RAG phase backlog
 
-Known faults in RAG and the assistant, most serious first. Line numbers are from commit
-`86049d5`. Items about account deletion use `050f7c1` (PR 23, not on `main` yet).
+Known faults in RAG and the assistant, and two other faults that affect launch, most serious
+first. Line numbers are from commit `58c6ff1`.
 
 **Findings 1 and 2 must be fixed before `RAG_ENABLED` is turned on in production.**
 
@@ -57,10 +57,10 @@ Two related gaps. Word lists close them only partly.
 
 ### 5. A large account may never be deleted
 
-Comes with account deletion (PR 23). Does not affect launch: these routes are off, so no
+Came with account deletion (PR 23). Does not affect launch: these routes are off, so no
 account has RAG or assistant rows.
 
-- Where: `app/auth.py:287`; time limit at `app/config.py:30` and `app/db.py:25`
+- Where: `app/auth.py:290`; time limit at `app/config.py:30` and `app/db.py:25`
 - Case: items are deleted in batches, but one statement removes the user row and cascades to
   every RAG and assistant row of that user. Query and turn rows are never purged. A large
   account can pass the 2 second statement timeout, and every retry fails the same way.
@@ -69,11 +69,11 @@ account has RAG or assistant rows.
 
 ### 6. Deleting an account can deadlock with assistant writes
 
-Comes with account deletion (PR 23). Does not affect launch: these routes are off.
+Came with account deletion (PR 23). Does not affect launch: these routes are off.
 
 - Where: `app/assistant/step_up.py:117-119` (`verify`, `activate`);
   `app/assistant/tools.py:362,518` (ticket, unlock) and `forget`;
-  `app/assistant/actions.py:69` (confirm); delete at `app/auth.py:287`
+  `app/assistant/actions.py:69` (confirm); delete at `app/auth.py:290`
 - Case: each of these locks one of the user's rows, then writes a row that needs the user
   row. Account deletion locks the user row, then removes those rows. If both run at once for
   one user, each waits for the other and the database cancels one.
@@ -91,9 +91,24 @@ Comes with account deletion (PR 23). Does not affect launch: these routes are of
 
 ## Later
 
-### 8. A deleted account's token gets 500, not 401, on some writes
+### 8. Parallel wrong passwords can pass the failure limit
 
-Comes with account deletion (PR 23). Does not affect launch: these routes are off.
+Affects launch slightly. Accepted.
+
+- Where: `app/auth.py:200,208` (login); `app/auth.py:108,116` (`/password` and account
+  deletion)
+- Case: the limit is checked before the password is verified, and the failure is recorded
+  after. Requests sent at the same moment can all pass the check, so more guesses are tried
+  than the limit allows. Hashing capacity and the edge request limit keep the excess small.
+- Fix, if wanted: count and record the attempt in one step, under the user row lock, before
+  the password is verified.
+- Status: reproduced for login on `86049d5` (12 of 64 parallel guesses were checked,
+  against a limit of 10). Read only for the other two. Not run on `58c6ff1`, where
+  production waits longer for a hashing slot, so the excess may differ.
+
+### 9. A deleted account's token gets 500, not 401, on some writes
+
+Came with account deletion (PR 23). Does not affect launch: these routes are off.
 
 - Where: `app/rag/documents.py:184` (upload), `app/rag/pipeline.py:227` (query),
   `app/assistant/memory.py:216` (add memory), `app/assistant/residence.py:172` (demo
@@ -105,7 +120,7 @@ Comes with account deletion (PR 23). Does not affect launch: these routes are of
   (`app/ai/router.py`).
 - Status: read only.
 
-### 9. One unreadable note breaks the memory list
+### 10. One unreadable note breaks the memory list
 
 - Where: `app/assistant/memory.py:319-324`
 - Case: one note that cannot be decrypted makes `GET /api/v1/assistant/memories` return 500.
@@ -114,7 +129,7 @@ Comes with account deletion (PR 23). Does not affect launch: these routes are of
 - Fix, if wanted: skip the note and log it, as recall does.
 - Status: reproduced.
 
-### 10. Vector search may miss a small owner's text in a large table
+### 11. Vector search may miss a small owner's text in a large table
 
 - Where: `app/rag/retrieval.py:498-500`
 - Case: the index scan has a row limit. If other owners' text is closer to the question, the
@@ -122,7 +137,7 @@ Comes with account deletion (PR 23). Does not affect launch: these routes are of
 - Fix: check the query plan on seeded data first.
 - Status: read only. Not reproduced.
 
-### 11. Hidden routes show that they exist
+### 12. Hidden routes show that they exist
 
 - Where: `app/rag/router.py:220,227`, `app/assistant/router.py:178,185`
 - Case: with the flag off, these routes should answer 404. A request body that is not valid
@@ -132,7 +147,7 @@ Comes with account deletion (PR 23). Does not affect launch: these routes are of
   body.
 - Status: reproduced.
 
-### 12. Prompt `assistant-v7` has no paid evaluation
+### 13. Prompt `assistant-v7` has no paid evaluation
 
 - Where: `README.md`, assistant evaluation notes
 - Case: the current assistant prompt has only run against the simulator, so its answer
