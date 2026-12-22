@@ -156,6 +156,17 @@ async def hold_user(session: AsyncSession, user_id: UUID) -> str:
     return password_hash
 
 
+async def require_verified(session: AsyncSession, user_id: UUID) -> None:
+    """401 when the account is gone, 403 until its email is verified."""
+    row = (
+        await session.execute(select(User.email_verified_at).where(User.id == user_id))
+    ).one_or_none()
+    if row is None:
+        raise _invalid_authentication()
+    if row.email_verified_at is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Email not verified")
+
+
 async def require_user(session: AsyncSession, user_id: UUID) -> None:
     """401 when the token's account no longer exists. Takes no lock."""
     if await session.scalar(select(User.id).where(User.id == user_id)) is None:

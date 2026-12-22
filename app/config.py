@@ -14,6 +14,10 @@ class RegistrationMode(StrEnum):
     INVITE = "invite"
 
 
+class SettingsRule(ValueError):
+    """A rule of ours, with fixed text that holds no setting value and is safe to print."""
+
+
 class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(
         case_sensitive=False, env_file=None, extra="ignore", hide_input_in_errors=True
@@ -45,14 +49,17 @@ class DatabaseSettings(BaseSettings):
         if self.database_url:
             try:
                 url = make_url(self.database_url)
-            except ArgumentError as exc:
-                raise ValueError("DATABASE_URL must be a valid SQLAlchemy URL") from exc
+            # The parser's own message can quote part of the password: drop it.
+            except (ArgumentError, ValueError):
+                raise SettingsRule("DATABASE_URL must be a valid SQLAlchemy URL") from None
             if url.drivername != "postgresql+asyncpg":
-                raise ValueError("DATABASE_URL must use postgresql+asyncpg")
+                raise SettingsRule("DATABASE_URL must use postgresql+asyncpg")
         elif not all((self.db_host, self.db_port, self.db_name, self.db_user, self.db_password)):
-            raise ValueError("Set DATABASE_URL or all five DB_HOST/PORT/NAME/USER/PASSWORD fields")
+            raise SettingsRule(
+                "Set DATABASE_URL or all five DB_HOST/PORT/NAME/USER/PASSWORD fields"
+            )
         elif not self.db_password.get_secret_value():
-            raise ValueError("DB_PASSWORD must not be empty")
+            raise SettingsRule("DB_PASSWORD must not be empty")
         return self
 
     @property
@@ -84,6 +91,8 @@ class Settings(DatabaseSettings):
     auth_password_failure_window_seconds: float = Field(default=900, gt=0, le=86400)
     # invite: registration needs an unused code from `python -m app.admin invite create`.
     auth_registration_mode: RegistrationMode = RegistrationMode.OPEN
+    # Rewrites need a verified email, and registration queues the verification mail.
+    auth_email_verification_required: bool = False
     # Counted from login; a refresh never extends it.
     auth_refresh_token_ttl_seconds: int = Field(default=2_592_000, ge=1, le=31_536_000)
     item_owner_limit: int = Field(default=10_000, ge=1, le=1_000_000)
