@@ -79,7 +79,7 @@ class Invite(Base):
 
 
 class RefreshToken(Base):
-    """Single use. A rotation's child keeps the family and its expiry."""
+    """One row per login; a refresh replaces the secret's hash. `id` is in the token."""
 
     __tablename__ = "refresh_tokens"
 
@@ -88,18 +88,13 @@ class RefreshToken(Base):
     user_id: Mapped[UUID] = mapped_column(
         PostgreSQLUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    family_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        UniqueConstraint("token_hash", name="uq_refresh_tokens_token_hash"),
         Index("ix_refresh_tokens_user", "user_id"),
-        Index("ix_refresh_tokens_family", "family_id"),
         Index("ix_refresh_tokens_expires", "expires_at"),
     )
 

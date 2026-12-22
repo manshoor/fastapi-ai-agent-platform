@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import tokens
 from app.config import RegistrationMode, Settings
 from app.db import get_session
-from app.invites import claim_invite, is_usable, set_invite_user
+from app.invites import claim_invite, forget_address, is_usable, set_invite_user
 from app.mail.codes import EmailKind, queue_email, void_codes
 from app.models import Item, User
 from app.schemas import (
@@ -225,7 +225,7 @@ async def login(
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(payload: RefreshRequest, request: Request, session: Session) -> TokenResponse:
     rotated = await tokens.rotate_refresh(session, payload.refresh_token)
-    # Commit either way: reuse revokes the family.
+    # Commit either way: reuse ends the login.
     await session.commit()
     if rotated is None:
         raise HTTPException(
@@ -277,6 +277,9 @@ async def delete_account(
     # Sign out first: a delete that stops part-way leaves no session that can be refreshed.
     await _lock_confirmed(session, owner_id, confirmed_hash)
     await tokens.revoke_all(session, owner_id)
+    # Before the user row goes: a registration holding one of these invites cannot
+    # deadlock with this transaction.
+    await forget_address(session, owner_id)
     await session.commit()
 
     # Cached item details expire within CACHE_TTL_MS (at most 5 s).

@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import Row, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Invite
+from app.models import Invite, User
 from app.tokens import hash_secret, new_secret
 
 LIST_LIMIT = 500
@@ -69,6 +69,18 @@ async def claim_invite(session: AsyncSession, code: str, email: str) -> UUID | N
 
 async def set_invite_user(session: AsyncSession, invite_id: UUID, user_id: UUID) -> None:
     await session.execute(update(Invite).where(Invite.id == invite_id).values(used_by=user_id))
+
+
+async def forget_address(session: AsyncSession, user_id: UUID) -> None:
+    """Remove an account's address from invites when it is deleted."""
+    address = select(User.email).where(User.id == user_id).scalar_subquery()
+    # Unbound, an unused invite would work for any address: revoke it too.
+    await session.execute(
+        update(Invite)
+        .where(Invite.email == address, Invite.used_at.is_(None))
+        .values(email=None, revoked_at=func.coalesce(Invite.revoked_at, func.clock_timestamp()))
+    )
+    await session.execute(update(Invite).where(Invite.used_by == user_id).values(email=None))
 
 
 async def list_invites(session: AsyncSession) -> list[Row]:
