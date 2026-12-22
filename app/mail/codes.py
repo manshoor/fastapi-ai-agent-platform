@@ -67,19 +67,50 @@ async def drop_waiting_mail(session: AsyncSession, user_id: UUID, kind: EmailKin
     )
 
 
-async def issue_code(session: AsyncSession, user_id: UUID, kind: EmailKind) -> str:
-    """A new code that replaces the account's earlier ones of this kind."""
-    await void_codes(session, user_id, kind)
+async def draft_code(session: AsyncSession, user_id: UUID, kind: EmailKind) -> tuple[UUID, str]:
+    """A code that works only after `activate_code`: its mail is not accepted yet.
+
+    It is stored as already expired, so earlier codes stay the only usable ones.
+    """
     code = new_secret()
-    await session.execute(
-        insert(EmailToken).values(
+    code_id = await session.scalar(
+        insert(EmailToken)
+        .values(
             code_hash=hash_secret(code),
             user_id=user_id,
             kind=kind,
-            expires_at=func.clock_timestamp() + CODE_LIFETIMES[kind],
+            expires_at=func.clock_timestamp(),
         )
+        .returning(EmailToken.id)
     )
-    return code
+    return code_id, code
+
+
+async def activate_code(session: AsyncSession, code_id: UUID, kind: EmailKind) -> None:
+    """Start the code's lifetime and void the older ones of this kind.
+
+    Nothing happens to a code that was voided since it was drafted.
+    """
+    activated = (
+        await session.execute(
+            update(EmailToken)
+            .where(EmailToken.id == code_id, EmailToken.used_at.is_(None))
+            .values(expires_at=func.clock_timestamp() + CODE_LIFETIMES[kind])
+            .returning(EmailToken.user_id, EmailToken.created_at)
+        )
+    ).one_or_none()
+    if activated is None:
+        return
+    await session.execute(
+        update(EmailToken)
+        .where(
+            EmailToken.user_id == activated.user_id,
+            EmailToken.kind == kind,
+            EmailToken.used_at.is_(None),
+            EmailToken.created_at < activated.created_at,
+        )
+        .values(used_at=func.clock_timestamp())
+    )
 
 
 def _usable(code: str, kind: EmailKind):

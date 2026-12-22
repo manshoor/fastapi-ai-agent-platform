@@ -1,6 +1,7 @@
 """Email verification, password reset, the mail outbox and the SMTP driver."""
 
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import ipaddress
@@ -11,8 +12,10 @@ import smtplib
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -26,7 +29,8 @@ from pydantic import BaseModel, model_validator
 from sqlalchemy import event, text
 
 from app.config import Settings
-from app.mail import smtp, worker
+from app.mail import router, smtp, worker
+from app.mail.codes import EmailKind
 from app.mail.config import MailSettings
 
 PASSWORD = "a-secure-password-123"
@@ -430,6 +434,129 @@ async def test_mail_no_longer_needed_is_logged_as_skipped(app, account, outbox, 
     assert row.sent_at is not None
 
 
+async def usable_codes(app: FastAPI) -> list:
+    rows = await query(
+        app,
+        "SELECT code_hash FROM email_tokens "
+        "WHERE used_at IS NULL AND expires_at > clock_timestamp()",
+    )
+    return [row.code_hash for row in rows]
+
+
+async def test_a_failed_send_keeps_the_code_the_user_holds(
+    app, client, account, outbox, monkeypatch
+):
+    owner = await account()
+    await deliver(app)
+    held = await reset_code(app, client, outbox, owner["email"])
+
+    with monkeypatch.context() as broken:
+        attempted = failing_with(broken, smtp.ServerUnavailable("TimeoutError"))
+        await forgot(client, owner["email"])
+        assert await once(app) is worker.Delivery.SERVER_DOWN
+
+    assert (await reset(client, code_in(attempted[0]))).status_code == 400
+    assert (await reset(client, held)).status_code == 204
+
+
+async def test_an_accepted_mail_leaves_one_usable_code(app, client, account, outbox):
+    owner = await account()
+    await deliver(app)
+    await reset_code(app, client, outbox, owner["email"])
+    newest = await reset_code(app, client, outbox, owner["email"])
+
+    hashes_live = await usable_codes(app)
+
+    # The verification code and the newest reset code.
+    assert len(hashes_live) == 2
+    assert hashlib.sha256(newest.encode()).hexdigest() in hashes_live
+
+
+async def test_a_password_change_during_a_send_voids_that_mails_code(
+    app, client, account, outbox, monkeypatch
+):
+    owner = await account()
+    await deliver(app)
+    await forgot(client, owner["email"])
+    activate = worker._activate
+
+    async def changed_first(*args):
+        assert (await change_password(client, owner)).status_code == 204
+        await activate(*args)
+
+    monkeypatch.setattr(worker, "_activate", changed_first)
+    assert await once(app) is worker.Delivery.HANDLED
+
+    assert (await reset(client, code_in(outbox[-1]))).status_code == 400
+
+
+@pytest.mark.parametrize("failure", [None, ValueError("later")])
+async def test_a_mailer_that_lost_its_lease_settles_nothing(
+    app, account, outbox, monkeypatch, failure
+):
+    await account()
+    if failure is not None:
+        failing_with(monkeypatch, failure)
+    prepare = worker._prepare
+
+    async def taken_over(session_factory, claim):
+        mail = await prepare(session_factory, claim)
+        await query(app, "UPDATE email_outbox SET lease_token = :lease", lease=uuid4())
+        return mail
+
+    monkeypatch.setattr(worker, "_prepare", taken_over)
+    await once(app)
+
+    (row,) = await outbox_rows(app)
+    assert row.sent_at is None and row.lease_token is not None
+    assert row.wait <= 0
+
+
+def waiting_state(slots: int) -> SimpleNamespace:
+    """App state for a mail request, with no database behind it."""
+
+    class Factory:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    return SimpleNamespace(
+        mail_requests=asyncio.Semaphore(slots), mail_dropped=0, session_factory=Factory
+    )
+
+
+async def test_a_mail_request_waits_for_a_slot(monkeypatch):
+    queued: list = []
+
+    async def queue(session, email, kind):
+        queued.append(email)
+
+    monkeypatch.setattr(router, "_queue_for", queue)
+    state = waiting_state(slots=0)
+    waiting = asyncio.create_task(router._request_mail(state, "a@example.com", EmailKind.RESET))
+    await asyncio.sleep(0.05)
+    assert queued == [] and not waiting.done()
+
+    state.mail_requests.release()
+    await asyncio.wait_for(waiting, timeout=1)
+
+    assert queued == ["a@example.com"] and state.mail_dropped == 0
+
+
+async def test_a_mail_request_dropped_after_the_wait_is_counted(monkeypatch, caplog):
+    monkeypatch.setattr(router, "REQUEST_WAIT_SECONDS", 0.01, raising=False)
+    state = waiting_state(slots=0)
+
+    for _ in range(2):
+        await router._request_mail(state, "a@example.com", EmailKind.RESET)
+
+    assert state.mail_dropped == 2
+    assert "Mail request dropped: busy count=2" in caplog.text
+    assert "a@example.com" not in caplog.text
+
+
 def failing_with(monkeypatch, error: Exception) -> list:
     attempted: list = []
 
@@ -483,11 +610,8 @@ async def test_a_temporary_failure_is_retried_for_a_day_at_most_15_minutes_apart
 
     assert len(attempted) == 9
     assert waits == [30, 60, 120, 240, 480, 900, 900, 900, 900]
-    # Only the newest code still works.
-    live = await query(app, "SELECT code_hash FROM email_tokens WHERE used_at IS NULL")
-    assert [r.code_hash for r in live] == [
-        hashlib.sha256(code_in(attempted[-1]).encode()).hexdigest()
-    ]
+    # No mail was accepted, so no code from one works.
+    assert await usable_codes(app) == []
     assert type(error).__name__ in caplog.text or "SMTPAuthenticationError" in caplog.text
     assert owner["email"] not in caplog.text and "a@example.com" not in caplog.text
     assert code_in(attempted[-1]) not in caplog.text
@@ -764,25 +888,50 @@ def write_certificate(directory) -> tuple[str, str]:
     return str(cert_path), str(key_path)
 
 
+# A reply sent one byte at a time: each byte is in time, the whole is not.
+DRIP = "drip"
+DRIP_SECONDS = 0.2
+
+
 @contextmanager
-def fake_smtp(context: ssl.SSLContext | None, commands: list[str], replies: dict | None = None):
+def fake_smtp(
+    context: ssl.SSLContext | None,
+    commands: list[str],
+    replies: dict | None = None,
+    implicit_tls: bool = False,
+):
     """One SMTP session. With no context it offers no STARTTLS."""
     listener = socket.create_server(("127.0.0.1", 0))
 
     def serve() -> None:
         connection, _ = listener.accept()
+        if implicit_tls:
+            connection = context.wrap_socket(connection, server_side=True)
         stream = connection.makefile("rwb")
 
         def reply(line: str) -> None:
             stream.write(f"{line}\r\n".encode())
             stream.flush()
 
+        def drip() -> None:
+            with contextlib.suppress(OSError):
+                for byte in b"250 " + b"x" * 20 + b"\r\n":
+                    stream.write(bytes([byte]))
+                    stream.flush()
+                    time.sleep(DRIP_SECONDS)
+
+        if replies and replies.get("GREETING") == DRIP:
+            drip()
+            return
         reply("220 fake")
-        encrypted = False
+        encrypted = implicit_tls
         while line := stream.readline().decode().rstrip():
             verb = line.split()[0].upper()
             commands.append(f"{verb} tls={encrypted}")
-            if replies and verb in replies:
+            if replies and replies.get(verb) == DRIP:
+                drip()
+                return
+            elif replies and verb in replies:
                 reply(replies[verb])
             elif verb == "EHLO":
                 offer = "STARTTLS" if context and not encrypted else "AUTH PLAIN"
@@ -893,3 +1042,33 @@ def test_the_driver_tells_refusals_from_outages(
 
     if step is not None:
         assert (raised.value.step, raised.value.code) == (step, code)
+
+
+@pytest.mark.parametrize(
+    ("security", "replies"),
+    [
+        ("starttls", {"GREETING": DRIP}),
+        ("starttls", {"RCPT": DRIP}),
+        ("tls", {"MAIL": DRIP}),
+    ],
+)
+def test_a_dripping_server_cannot_outlast_the_send_deadline(
+    tmp_path, monkeypatch, security, replies
+):
+    cert, key = write_certificate(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", cert)
+    implicit = security == "tls"
+
+    with fake_smtp(server_context(cert, key), [], replies, implicit_tls=implicit) as port:
+        settings = mail_settings(
+            smtp_host="127.0.0.1",
+            smtp_port=port,
+            smtp_security=security,
+            smtp_timeout_seconds=1,
+        )
+        message = smtp.compose(settings, "to@example.com", "Subject", "Body\n")
+        started = time.monotonic()
+        with pytest.raises(smtp.ServerUnavailable, match="TimeoutError"):
+            smtp.send(settings, message)
+
+    assert time.monotonic() - started < 2.5

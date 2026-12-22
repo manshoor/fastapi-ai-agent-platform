@@ -180,22 +180,22 @@ docker compose run --rm api python -m app.admin invite revoke INVITE_ID
 
 Mail is sent by a separate process, `python -m app.mail.worker`. The API only writes an `email_outbox` row (account and kind); the mailer creates the code while sending and stores its hash. Normal Compose runs no mailer.
 
-- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
+- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Turning it on also blocks rewrites for existing accounts until they ask for a new mail (`email/resend`) and verify. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
 - The user must be signed in to submit a verification code, and the code must be theirs. Otherwise someone could register another person's address and have that person's click verify the account. A password reset needs no sign-in.
-- A verification code lasts 24 hours, a reset code 30 minutes. Each works once, and a newer code of the same kind replaces it. An account gets at most 3 mails an hour.
+- A verification code lasts 24 hours, a reset code 30 minutes. Each works once. A newer code of the same kind replaces it once the mail server has accepted its mail, so a failed send leaves the earlier code working. An account gets at most 3 mails an hour.
 - A reset revokes every login, verifies the email and clears the account's password failures. A password change voids outstanding reset codes.
-- `forgot` and `resend` answer before looking the address up. A restart or a burst can drop a request; ask again.
+- `forgot` and `resend` answer before looking the address up. An accepted request waits up to 10 s for a free slot. A restart or a longer burst can drop it, logged with a running count; ask again.
 - A failed send is retried with growing delays, at most 15 minutes apart, until the mail is too old: 24 hours for verification, 1 hour for a reset. A retry carries a new code. A retry is dropped unsent when the account has since asked for the same kind of mail. A password change or reset drops waiting reset mail.
 - Only a permanent (5xx) refusal of the recipient (RCPT) fails at once. It counts towards the hourly limit and is logged as `Mail refused kind=... code=...`. A 5xx at any other step is retried, since the account or sender domain may be at fault. Logs hold the exception class, step and status code, never an address or the server's text. Only mail that is too old is deleted before the 7-day purge.
 - While the server cannot be reached, or refuses TLS, the sign-in or the sender, the mailer pauses 30 seconds between tries.
-- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest code works.
+- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest accepted mail's code works.
 
 | Mailer setting | Meaning |
 | --- | --- |
 | `SMTP_HOST`, `SMTP_FROM` | Required. |
 | `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither; ASCII only. |
-| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. |
+| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. Bounds each network step and one whole send. |
 | `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
 | `MAIL_POLL_SECONDS` | 2. |
 
