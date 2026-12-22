@@ -17,6 +17,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    # The foreign key locks users: fail fast instead of queueing API writes behind it.
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.create_table(
         "ai_usage",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
@@ -31,4 +33,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.drop_table("ai_usage")

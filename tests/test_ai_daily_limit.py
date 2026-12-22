@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 
 from app.ai import dispatcher
 from app.ai.config import AISettings
@@ -167,6 +167,27 @@ async def test_prune_removes_only_rows_older_than_thirty_days(app):
     assert await prune_usage(session_factory=factory) == 1
     assert await prune_usage(session_factory=factory) == 0
     assert await usage_count(app) == 1
+
+
+async def test_prune_can_use_the_created_at_index(app):
+    # A volatile clock_timestamp() in the filter would force a scan of the whole table.
+    executed: list[tuple[str, tuple]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if statement.startswith("DELETE FROM ai_usage"):
+            executed.append((statement, parameters))
+
+    engine = app.state.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        await prune_usage(session_factory=app.state.session_factory)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    ((statement, parameters),) = executed
+    async with app.state.engine.connect() as connection:
+        await connection.exec_driver_sql("SET LOCAL enable_seqscan = off")
+        plan = await connection.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+        assert "Index Cond: (created_at <=" in "\n".join(plan.scalars())
 
 
 async def test_dispatcher_prunes_old_usage(app, monkeypatch):
