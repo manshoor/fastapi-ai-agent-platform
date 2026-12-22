@@ -21,7 +21,6 @@ import argparse
 import os
 import secrets
 import shlex
-import shutil
 import sys
 from pathlib import Path
 from runpy import run_path
