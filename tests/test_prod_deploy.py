@@ -909,6 +909,23 @@ def test_a_stale_marker_does_not_stop_a_running_site(dirs, monkeypatch):
     assert not server.ran("stop edge") and not server.ran(" up ")
 
 
+def test_an_edge_without_its_app_is_recovered(dirs, monkeypatch):
+    """What prod_certs.py leaves: the edge alone."""
+    marker = killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server()
+    server.down = {"api"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert server.ran("--force-recreate --no-deps edge") and not marker.exists()
+
+
+def test_a_running_site_behind_a_marker_is_reported(dirs, monkeypatch, capsys):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    assert act(dirs, Server(), "deploy", NEW) != 0
+    assert "not checked since" in capsys.readouterr().err
+
+
 def test_a_database_off_its_pin_is_not_recovered(dirs, capsys):
     killed_switch(dirs)
     server = Down(head=OLD)
@@ -970,7 +987,8 @@ def test_a_lapsed_certificate_has_a_way_out(dirs, capsys):
     server = Down(failing=["prod_smoke.py --domain", "-checkend"])
     assert act(dirs, server, "deploy", NEW) != 0
     errors = capsys.readouterr().err
-    assert f"sudo rm {marker}" in errors and "prod_certs.py issue" in errors
+    assert "sudo python3 scripts/prod_certs.py issue --agree-tos" in errors
+    assert f"rm {marker}" not in errors and marker.exists()
 
 
 def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:

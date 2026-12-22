@@ -405,25 +405,18 @@ class _Deployer:
     def _check_certificate(self) -> None:
         """The smoke test at the end needs a real certificate: find out before changing."""
         certificate = str(self.state / "tls" / "edge.pem")
-        way = ""
-        if self.marker.exists():
-            way = (
-                f". The edge was left stopped, so first: sudo rm {self.marker} . That lets "
-                "prod_certs.py start the recorded app unchecked: deploy again right after"
-            )
+        issue = "sudo python3 scripts/prod_certs.py issue --agree-tos"
         command = ["openssl", "x509", "-noout", "-in", certificate]
         # The issuer first: the one-day placeholder would also fail the expiry check.
         if "placeholder" in self._ok([*command, "-issuer"]):
-            raise DeployError(f"no certificate yet: run scripts/prod_certs.py issue first{way}")
+            raise DeployError(f"no certificate yet: run {issue}")
         if self._code([*command, "-checkend", "86400"]):
-            raise DeployError(
-                f"the certificate ends within a day: run scripts/prod_certs.py issue{way}"
-            )
+            raise DeployError(f"the certificate ends within a day: run {issue}")
         # Browsers, and the smoke test, refuse a staging or test certificate.
         if self._code(["openssl", "verify", "-untrusted", certificate, certificate]):
             raise DeployError(
                 "this server does not trust the certificate (a staging one?): "
-                f"run scripts/prod_certs.py issue --agree-tos --replace{way}"
+                f"run {issue} --replace"
             )
 
     def _check_commit(self, commit: str) -> None:
@@ -654,8 +647,8 @@ class _Deployer:
         """A killed run left the edge stopped: serve the recorded release before anything
         that needs GitHub, the registry, disk space or the certificate check.
 
-        A running edge is left alone, whatever the marker says, and so is a database off
-        its pin: the checks that follow report it with nothing stopped.
+        A running site (edge and app) is left alone, whatever the marker says, and so is a
+        database off its pin: the checks that follow report it with nothing stopped.
         """
         running = _read_release(self.current)
         if not self.marker.exists() or not running:
@@ -663,8 +656,15 @@ class _Deployer:
         candidate = self.stack
         try:
             self.stack = self._files_of(running.app.commit)
-            edge = ["ps", "--status", "running", "--quiet", "edge"]
-            if self._compose(self.current, *edge).strip() or self._off_pin(running):
+            up = ["ps", "--status", "running", "--quiet"]
+            if all(self._compose(self.current, *up, name).strip() for name in ("edge", "api")):
+                _say(
+                    "The site is running, but was stopped on purpose earlier: leaving it "
+                    "open. The running release was not checked since.",
+                    sys.stderr,
+                )
+                return
+            if self._off_pin(running):
                 return
             _say("The edge was left stopped: starting the recorded release first.", sys.stdout)
             self._open_recorded()

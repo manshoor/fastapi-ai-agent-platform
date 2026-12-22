@@ -34,6 +34,7 @@ PROJECT = "fastapi-prod"
 # As in prod_deploy.py.
 EDGE_STOPPED = "edge.stopped"
 WAIT_SECONDS = 600
+APP_SERVICES = ("api", "worker", "dispatcher", "mailer")
 
 Runner = Callable[[list[str]], int]
 
@@ -151,15 +152,17 @@ def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
         if not held:
             print("FAIL: another deploy or certificate run holds the lock", file=sys.stderr)
             return 1
-        # check and issue start the edge; renew never does.
-        if args.action != "renew" and stopped.exists():
+        # check and issue start the edge; renew never does. A deploy that left it stopped
+        # did not check the app behind it: then the edge starts alone and answers 502.
+        running = [*compose, "exec", "-T", "edge", "true"]
+        if args.action != "renew" and stopped.exists() and run(running):
+            if code := run([*compose, "stop", *APP_SERVICES]):
+                print(f"FAIL: exit {code}: the app could not be stopped", file=sys.stderr)
+                return code
             print(
-                f"FAIL: a deploy left the edge stopped ({stopped}), so the app behind it was "
-                "not checked: run the deploy or rollback again first. If only the certificate "
-                "is at fault, remove that file and run this again",
-                file=sys.stderr,
+                "A deploy left the edge stopped, so the app is kept stopped and the site "
+                "answers 502 until the deploy or rollback is run again."
             )
-            return 1
         return _certificate(args, compose, domain, run)
 
 

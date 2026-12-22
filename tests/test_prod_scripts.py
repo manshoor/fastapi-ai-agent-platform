@@ -317,14 +317,41 @@ def test_issue_can_replace_a_certificate_that_is_not_due(tmp_path):
     assert "--force-renewal" in commands[1] and "--keep-until-expiring" not in commands[1]
 
 
-@pytest.mark.parametrize("action", [("check",), ("issue",)])
-def test_certificates_do_not_start_an_edge_a_deploy_left_stopped(tmp_path, capsys, action):
-    """That would open an app that was not checked."""
+APP_STOP = ["stop", "api", "worker", "dispatcher", "mailer"]
+
+
+@pytest.mark.parametrize("action", ["check", "issue"])
+def test_certificates_open_a_stopped_edge_only_without_the_app(tmp_path, capsys, action):
+    """The app behind it was not checked. The edge alone answers the challenge."""
     _, state = initialize(tmp_path)
     (state / "edge.stopped").touch()
-    code, commands = run(tmp_path, *action, "--agree-tos")
-    assert code != 0 and not commands
-    assert "edge.stopped" in capsys.readouterr().err
+    # `exec edge true` fails: the edge is not running.
+    code, commands = run(tmp_path, action, "--agree-tos", failing="true")
+    assert code == 0
+    assert commands[1][-5:] == APP_STOP and "up" in commands[2]
+    assert (state / "edge.stopped").exists()
+    assert "kept stopped" in capsys.readouterr().out
+
+
+def test_certificates_leave_the_app_of_a_running_edge_alone(tmp_path):
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+    code, commands = run(tmp_path, "issue", "--agree-tos")
+    assert code == 0 and not any("stop" in command for command in commands)
+
+
+def test_certificates_do_not_open_the_edge_if_the_app_cannot_be_stopped(tmp_path):
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+
+    class Stuck(Recorder):
+        def __call__(self, command):
+            return super().__call__(command) or int("stop" in command)
+
+    recorder = Stuck("true")
+    arguments = ["--config-dir", str(tmp_path / "config"), "issue", "--agree-tos"]
+    assert certs["main"](arguments, recorder) != 0
+    assert not starts(recorder.commands)
 
 
 def test_the_certificate_edge_start_has_a_limit(tmp_path):
