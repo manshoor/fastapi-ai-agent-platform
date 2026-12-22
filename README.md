@@ -112,9 +112,14 @@ unset TOKEN PASSWORD
 
 | Method and path | Success | Contract |
 | --- | --- | --- |
-| `POST /api/v1/auth/register` | 201 | JSON `email`, `password`; returns user metadata. |
-| `POST /api/v1/auth/login` | 200 | Form `username`, `password`; returns `access_token`, `token_type="bearer"`, `expires_in`. 429 after repeated wrong passwords for one account. |
-| `POST /api/v1/items` | 201 | JSON `title`, optional `description` (default `""`). |
+| `POST /api/v1/auth/register` | 201 | JSON `email`, `password`, and `invite_code` in invite mode; returns user metadata. |
+| `POST /api/v1/auth/login` | 200 | Form `username`, `password`; returns `access_token`, `token_type="bearer"`, `expires_in`, `refresh_token`. 429 after repeated wrong passwords for one account. |
+| `POST /api/v1/auth/refresh` | 200 | JSON `refresh_token`; same response as login with a new refresh token; 401 otherwise. |
+| `POST /api/v1/auth/logout` | 204 | JSON `refresh_token`; revokes that login. 204 for unknown tokens too. |
+| `POST /api/v1/auth/logout-all` | 204 | Bearer token; revokes every login. |
+| `POST /api/v1/auth/password` | 204 | Bearer token, JSON `current_password`, `new_password`; revokes every login. 403 wrong password. |
+| `DELETE /api/v1/auth/me` | 204 | Bearer token, JSON `password`; deletes the account and its data. 403 wrong password. |
+| `POST /api/v1/items` | 201 | JSON `title`, optional `description` (default `""`). `409 {"detail":"Item limit reached"}` at `ITEM_OWNER_LIMIT`. |
 | `GET /api/v1/items/{item_id}` | 200 | Owner-scoped detail; may use cache. |
 | `GET /api/v1/items?limit=50&cursor=...` | 200 | Owner-scoped `{ "items": [...], "next_cursor": ... }`; DB-only. |
 | `PATCH /api/v1/items/{item_id}` | 200 | Supplied `title` and/or `description` only; returns committed mutation. |
@@ -136,16 +141,43 @@ All item routes require `Authorization: Bearer <access_token>`. Ownership comes 
 
 ### Authentication and local security boundary
 
-JWTs use HS256 with a generated secret decoded from hex (at least 32 bytes), a fixed algorithm allowlist, canonical UUID subject, and required/verified `sub`, `iat`, `exp`, `iss`, and `aud` claims. Default lifetime is 900 seconds. Authorization is stateless: valid tokens resolve an owner UUID without an account lookup, including on cache hits. There are **no account deletion/disable, password-change, logout/revocation, or refresh-token endpoints**; issued tokens remain valid until expiry. Do not infer revocation from clearing a browser token.
+JWTs use HS256 with a generated secret decoded from hex (at least 32 bytes), a fixed algorithm allowlist, canonical UUID subject, and required/verified `sub`, `iat`, `exp`, `iss`, and `aud` claims. Default lifetime is 900 seconds. Authorization is stateless: valid tokens resolve an owner UUID without an account lookup, including on cache hits.
+
+- Login also returns a refresh token (`AUTH_REFRESH_TOKEN_TTL_SECONDS`, 30 days, counted from login and not extended). Each refresh token works once; using it again ends that login, and so does signing out with an old one. Parallel refreshes with one token count as reuse: one succeeds and the login ends. A login is one row, so refreshing never grows the database. An account has at most 50 logins; a further one signs the oldest out. Only hashes are stored.
+- Sign-out, password change and account deletion revoke refresh tokens at once. **An access token already issued keeps working until it expires** (at most `AUTH_TOKEN_TTL_SECONDS`): reads still succeed, or return nothing after deletion. Writes with a deleted account's token return 401.
+- A client that loses a refresh response and retries is signed out.
+- Deleting an account clears its address from invites and revokes unused invites bound to it.
+- Wrong passwords at password change and account deletion count against the same limit as login.
+- After deletion, a cached item detail can be served for up to `CACHE_TTL_MS` (at most 5 s).
 
 Registration/login have bounded password-hashing work and the per-account login failure limit above, not public-service abuse controls. Trade-offs: anyone who knows an account's email can block its password logins for one window. The count runs before Argon2 without a lock, because no transaction may span hashing, so parallel wrong guesses can pass the limit by the attempts already admitted to hashing when it is reached (per process: the 2 running plus those its 100 ms queue admits). Keep the loopback binding. The optional remote benchmark below uses authenticated SSH forwarding; it does not turn this into a production TLS deployment. Treat `.env` and CSV bearer fixtures as secrets, never publish them or paste them into reports.
+
+### Invite-only registration
+
+`AUTH_REGISTRATION_MODE=invite` makes registration require a single-use invite code; the default `open` does not. A missing, used, expired, revoked or wrong-address code gets `403 {"detail":"Invalid invite"}` before anything that shows whether the email exists. Someone holding a valid invite can still learn that an address is registered from the 409.
+
+Operators manage invites with database settings only:
+
+```bash
+docker compose run --rm api python -m app.admin invite create --email guest@example.com --days 7
+```
+
+```bash
+docker compose run --rm api python -m app.admin invite list
+```
+
+```bash
+docker compose run --rm api python -m app.admin invite revoke INVITE_ID
+```
+
+`create` prints the code once; only its hash is stored. `--email` and `--days` (1 to 90, default 7) are optional.
 
 ## Configuration and resource bounds
 
 `app/config.py` reads process environment only, with **no implicit dotenv loading**. Compose explicitly supplies its environment. Required application settings are `REDIS_URL`, `JWT_SECRET`, and either `DATABASE_URL` or all of `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`. An explicit `DATABASE_URL` wins and must use `postgresql+asyncpg`. Component-based URL construction safely handles password URL-reserved characters.
 Source selection happens before component-field validation: a nonempty explicit URL ignores all five unused `DB_*` values, even malformed ones. An empty URL falls back to components; an invalid nonempty URL fails rather than falling back.
 
-Normal Compose configures database/user `app`, database host `db`, and Redis database 0. `.env` supplies `POSTGRES_PASSWORD`, `JWT_SECRET`, `API_PORT`, `AUTH_TOKEN_TTL_SECONDS`, `HOST_UID`, `HOST_GID`, and optionally `DATABASE_URL`. Other application tuning settings below require an explicit service environment change; merely adding them to `.env` does not forward them into containers.
+Normal Compose configures database/user `app`, database host `db`, and Redis database 0. `.env` supplies `POSTGRES_PASSWORD`, `JWT_SECRET`, `API_PORT`, `AUTH_TOKEN_TTL_SECONDS`, `AUTH_REGISTRATION_MODE`, `ITEM_OWNER_LIMIT`, `HOST_UID`, `HOST_GID`, and optionally `DATABASE_URL`. Other application tuning settings below require an explicit service environment change; merely adding them to `.env` does not forward them into containers.
 
 | Application setting | Default/bound |
 | --- | --- |
@@ -156,6 +188,9 @@ Normal Compose configures database/user `app`, database host `db`, and Redis dat
 | `AUTH_TOKEN_TTL_SECONDS` | 900; accepted range 1–86,400. |
 | `AUTH_HASH_CONCURRENCY` / `AUTH_HASH_QUEUE_TIMEOUT_SECONDS` | 2 hashing workers/process; 100 ms admission wait. Cancellation does not free an occupied permit before hashing ends. |
 | `AUTH_PASSWORD_FAILURE_LIMIT` / `AUTH_PASSWORD_FAILURE_WINDOW_SECONDS` | 10 wrong passwords per account per 900 s, then 429; accepted ranges 1–1,000 and up to 86,400 s. |
+| `AUTH_REGISTRATION_MODE` | `open`, or `invite`. |
+| `AUTH_REFRESH_TOKEN_TTL_SECONDS` | 2,592,000 (30 days); accepted range 1–31,536,000. |
+| `ITEM_OWNER_LIMIT` | 10,000 items per account; accepted range 1–1,000,000. Creates of one account run one after another to count it. |
 | `JWT_ISSUER` / `JWT_AUDIENCE` | `fastapi-crud` / `fastapi-crud-api`. |
 
 Each process owns its engine/Redis pool; each request gets its own session. Cache hits do not acquire a database connection. PostgreSQL allows 100 connections: budget **replicas × API workers × 10**, retaining **at least 20** connections for migrations, tools, and other non-API work. More virtual users do not mean more database connections. Do not scale workers past that budget or treat this as autoscaling guidance.
@@ -257,7 +292,7 @@ The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
 - `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
-- `publish` (`main` pushes only) needs `lint`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
+- `publish` (`main` pushes only) needs `lint`, `audit`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
 
 A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The script compresses the layers again on every run, so a re-run on an updated runner (another skopeo or compression library) can give other layer digests and be refused the same way. The fix in both cases is a new commit on `main`, which publishes normally.
 
@@ -276,6 +311,19 @@ To run local images with Compose, set `APP_IMAGE` and `POSTGRES_IMAGE`. The over
 ```bash
 docker compose -f compose.yaml -f compose.image.yaml up -d --wait api
 ```
+
+## Dependency audit
+
+The `audit` CI job fails on a known vulnerability in a locked runtime package, meaning what the runtime image installs (`uv export --no-dev`). `scripts/audit_dependencies.py` asks the public [OSV database](https://osv.dev) about each name and version. It does not check dev packages, base images or Debian packages. Run it the same way locally:
+
+```bash
+uv export --locked --no-dev --no-emit-project --no-hashes --output-file /tmp/runtime.txt
+uv run --locked python scripts/audit_dependencies.py /tmp/runtime.txt
+```
+
+- **Findings.** Upgrade the package. If there is no fixed release, check whether our code reaches the flaw, then add an `[[ignore]]` entry to `.github/audit-ignore.toml` with `id`, `package`, `reason` and `review_by`. The entry counts through `review_by`; the job fails again the next day. An OSV entry and its aliases can have separate IDs; list each one the job prints.
+- **OSV outage.** The script tries four times, then exits 2 and the job fails. `publish` needs the job, so nothing is published until you re-run it. There is no switch to skip it.
+- **New advisories** can turn the job red on a commit that changed no dependency. It runs only on pushes, pull requests and manual runs, not on a schedule.
 
 ## GitOps demo
 

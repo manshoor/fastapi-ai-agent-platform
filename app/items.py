@@ -16,7 +16,7 @@ from app.cache import ItemCache
 from app.db import get_session
 from app.models import Item
 from app.schemas import ItemCreate, ItemPage, ItemPatch, ItemResponse
-from app.security import get_current_user_id
+from app.security import get_current_user_id, hold_user, require_user
 
 router = APIRouter(prefix="/api/v1/items", tags=["items"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -63,7 +63,17 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
 
 
 @router.post("", response_model=ItemResponse, status_code=status.HTTP_201_CREATED)
-async def create_item(payload: ItemCreate, owner_id: Owner, session: Session) -> ItemResponse:
+async def create_item(
+    payload: ItemCreate, request: Request, owner_id: Owner, session: Session
+) -> ItemResponse:
+    # The user lock makes parallel creates count one after another.
+    await hold_user(session, owner_id)
+    owned = await session.scalar(
+        select(func.count()).select_from(Item).where(Item.owner_id == owner_id)
+    )
+    if owned >= request.app.state.settings.item_owner_limit:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="Item limit reached")
+
     item = Item(owner_id=owner_id, **payload.model_dump())
     session.add(item)
     await session.flush()
@@ -123,6 +133,8 @@ async def patch_item(
     )
     item = await session.scalar(statement)
     if item is None:
+        # A deleted account's token gets 401 on writes, not 404.
+        await require_user(session, owner_id)
         raise _not_found()
     response = ItemResponse.model_validate(item)
     await session.commit()
@@ -137,6 +149,8 @@ async def delete_item(
     statement = delete(Item).where(Item.owner_id == owner_id, Item.id == item_id).returning(Item.id)
     deleted_id = await session.scalar(statement)
     if deleted_id is None:
+        # A deleted account's token gets 401 on writes, not 404.
+        await require_user(session, owner_id)
         raise _not_found()
     await session.commit()
     await _cache(request).invalidate(owner_id, item_id)

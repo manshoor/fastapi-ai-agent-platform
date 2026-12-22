@@ -1,7 +1,7 @@
 """Accepted rewrites over time, for the daily limits; rows outlive the account.
 
 Revision ID: 0015_ai_usage
-Revises: 0013_memory_tools
+Revises: 0014_accounts
 """
 
 from collections.abc import Sequence
@@ -11,7 +11,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0015_ai_usage"
-down_revision: str | None = "0013_memory_tools"
+down_revision: str | None = "0014_accounts"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
