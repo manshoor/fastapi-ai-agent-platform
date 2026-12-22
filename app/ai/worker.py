@@ -10,6 +10,7 @@ from aiokafka.errors import KafkaError
 
 from app.ai.config import AISettings
 from app.ai.dispatcher import install_stop_signals, wait_for_tick
+from app.ai.failures import Stage, log_failure
 from app.ai.kafka import close_producer, create_producer, handle_record
 from app.ai.processing import HandleResult, ProviderFactory, SessionFactory
 from app.ai.provider import OpenAIRewriter
@@ -101,9 +102,11 @@ class PartitionProcessor(ConsumerRebalanceListener):
             self.tasks.pop(tp, None)
 
     async def process_partition(self, tp: TopicPartition, records: Sequence[Any]) -> None:
+        stage = Stage.RECORD
         try:
             for record in records:
                 while not self.stop.is_set() and tp not in self.revoking:
+                    stage = Stage.RECORD
                     async with self.semaphore:
                         if self.stop.is_set() or tp in self.revoking:
                             return
@@ -127,6 +130,7 @@ class PartitionProcessor(ConsumerRebalanceListener):
                     if tp in self.revoking:
                         return
                     # Offset + 1 only, never the consumer's already-prefetched position.
+                    stage = Stage.COMMIT_OFFSET
                     async with self.commit_lock:
                         async with asyncio.timeout(10):
                             await self.consumer.commit({tp: record.offset + 1})
@@ -134,6 +138,10 @@ class PartitionProcessor(ConsumerRebalanceListener):
                     break
                 else:
                     return
+        except Exception as error:
+            # Logged here because drain() collects task errors without raising them.
+            log_failure(stage, error)
+            raise
         finally:
             if tp not in self.revoking and tp in self.consumer.assignment():
                 self.consumer.resume(tp)
@@ -185,6 +193,7 @@ async def run_worker(settings: AISettings | None = None) -> None:
     consumer = None
     processor = None
     shared_provider = None
+    stage = Stage.STARTUP
     try:
         shared_provider = OpenAIRewriter(settings, telemetry)
         producer = await create_producer(settings)
@@ -220,7 +229,11 @@ async def run_worker(settings: AISettings | None = None) -> None:
         consumer.subscribe([settings.kafka_request_topic], listener=processor)
         async with asyncio.timeout(15):
             await consumer.start()
+        stage = Stage.CONSUME
         await consume(consumer=consumer, processor=processor, stop=stop)
+    except Exception as error:
+        log_failure(stage, error)
+        raise
     finally:
         stop.set()
         try:
@@ -251,7 +264,9 @@ def main() -> None:
         asyncio.run(run_worker())
     except KeyboardInterrupt:
         pass
-    except Exception:
+    except Exception as error:
+        # Also covers settings and shutdown failures, which have no stage of their own.
+        log_failure(Stage.PROCESS, error)
         raise SystemExit("AI worker stopped after a dependency failure") from None
 
 

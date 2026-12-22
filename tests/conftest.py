@@ -20,6 +20,8 @@ from app.config import Settings
 # Cleanup runs before every test on its own connections: the app's 100 ms Redis and 1 s
 # database connect timeouts fail on a busy runner, where a name lookup alone can be slower.
 CLEANUP_CONNECT_SECONDS = 10
+# A lock a test leaked must fail the next test, not hang the job.
+CLEANUP_STATEMENT_SECONDS = 10
 
 
 @pytest.fixture
@@ -49,7 +51,12 @@ async def app(settings: Settings) -> AsyncIterator[FastAPI]:
 # Callers must have checked that both destinations are test-only.
 async def _empty_database(url: URL) -> None:
     engine = create_async_engine(
-        url, poolclass=NullPool, connect_args={"timeout": CLEANUP_CONNECT_SECONDS}
+        url,
+        poolclass=NullPool,
+        connect_args={
+            "timeout": CLEANUP_CONNECT_SECONDS,
+            "server_settings": {"statement_timeout": f"{CLEANUP_STATEMENT_SECONDS}s"},
+        },
     )
     try:
         async with engine.begin() as connection:
@@ -58,7 +65,7 @@ async def _empty_database(url: URL) -> None:
                     "TRUNCATE TABLE assistant_tool_calls, pending_actions, assistant_turns, "
                     "tickets, bookings, devices, memberships, apartments, buildings, "
                     "rag_connector_runs, rag_queries, rag_outbox, rag_chunks, rag_documents, "
-                    "ai_outbox, ai_jobs, items, invites, refresh_tokens, email_tokens, "
+                    "ai_outbox, ai_jobs, ai_usage, items, invites, refresh_tokens, email_tokens, "
                     "email_outbox, users CASCADE"
                 )
             )
