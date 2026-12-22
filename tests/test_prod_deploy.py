@@ -56,6 +56,8 @@ class Server:
         # A container of this service runs another image than the release names.
         self.wrong_service = ""
         self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
+        # The image of the database container, when it is not the recorded one.
+        self.database_image = ""
         # (a part of a command, the signal that arrives while it runs)
         self.signals: list[tuple[str, signal.Signals]] = []
         # Services that are not running, and those the new file would recreate.
@@ -112,6 +114,8 @@ class Server:
             )
         if "config" in command and "--hash" in command:
             return f"{command[-1]} hash-{command[-1]}\n"
+        if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
+            return (self.database_image or self._pin("POSTGRES_IMAGE")) + "\n"
         if "config-hash" in line:
             service = command[-1].removeprefix("id-")
             return "older\n" if service in self.changed else f"hash-{service}\n"
@@ -685,7 +689,7 @@ def test_an_upgrade_with_the_database_down_stops(dirs, capsys):
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran(" up ") and not server.ran("pg_dump")
     errors = capsys.readouterr().err
-    assert "database is not running" in errors and "up --detach --no-deps db" in errors
+    assert "database is not running" in errors and "--detach --no-deps db" in errors
 
 
 def test_a_first_install_has_nothing_to_dump(dirs):
@@ -810,6 +814,133 @@ def test_more_values_the_mailer_would_not_take(dirs, capsys, line):
     assert not server.ran("imagetools")
     errors = capsys.readouterr().err
     assert line.partition("=")[0] in errors and "local-fake" not in errors
+
+
+MOVED = "ghcr.io/x/postgres@sha256:" + "e" * 64
+
+
+@pytest.mark.parametrize("command", [("deploy", NEW), ("rollback", FLOOR)])
+def test_a_database_that_left_its_pin_is_refused_with_the_site_up(dirs, capsys, command):
+    """A `deploy --postgres` that stopped at `up db` leaves this behind."""
+    installed(dirs)
+    server = Server(head=command[1])
+    server.database_image = MOVED
+    assert act(dirs, server, *command) != 0
+    assert not server.ran("stop edge") and not server.ran("--detach --no-deps db")
+    errors = capsys.readouterr().err
+    saved = dirs[1] / "releases" / OLD / "compose.prod.yaml"
+    assert f"{saved} up --wait --wait-timeout" in errors and "--no-deps db" in errors
+    assert "env -i" in errors and "release.env" in errors
+
+
+def test_the_deploy_that_moved_the_database_can_be_run_again(dirs):
+    installed(dirs)
+    server = Server()
+    server.database_image = f"{deploy['POSTGRES_IMAGE']}@{digest(deploy['POSTGRES_IMAGE'], NEW)}"
+    assert act(dirs, server, "deploy", NEW, "--postgres", "--recreate-stores") == 0
+
+
+def test_a_failed_database_move_prints_the_repair(dirs, capsys):
+    installed(dirs)
+    server = Server(failing="--detach --no-deps db")
+    assert act(dirs, server, "deploy", NEW, "--postgres", "--recreate-stores") != 0
+    assert not server.ran("stop edge")
+    assert "--no-deps db" in capsys.readouterr().err
+
+
+def killed_switch(dirs) -> Path:
+    """What a SIGKILL between `stop edge` and `up edge` leaves."""
+    installed(dirs)
+    marker = dirs[1] / "edge.stopped"
+    marker.touch()
+    return marker
+
+
+def test_a_rerun_opens_the_recorded_release_before_any_check(dirs, monkeypatch):
+    marker = killed_switch(dirs)
+    # Nothing that needs the network, disk space or the certificate may come first.
+    free_space(monkeypatch, 1)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert server.index("--force-recreate --no-deps edge") < server.index("prod_smoke.py --domain")
+    assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
+    # The low disk then stops the deploy, with the site already serving.
+    assert not server.ran("imagetools") and not marker.exists()
+
+
+def test_a_rerun_then_goes_on_as_usual(dirs):
+    killed_switch(dirs)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
+
+
+def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkeypatch):
+    marker = killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server(failing="exec -T api python")
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("--force-recreate --no-deps edge") and marker.exists()
+
+
+def test_the_marker_lasts_while_the_edge_is_stopped_on_purpose(dirs):
+    installed(dirs)
+    marker = dirs[1] / "edge.stopped"
+    assert not marker.exists()
+    server = Server(failing=["prod_smoke.py --domain", "exec -T api python"])
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert marker.exists()
+
+
+def test_every_wait_has_a_limit(dirs, capsys):
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    waits = [line for line in server.lines() if " up " in line and "--wait" in line]
+    assert waits and all("--wait-timeout 600" in line for line in waits)
+
+
+def test_saved_files_are_renamed_into_place(dirs, monkeypatch):
+    """A cut write must not leave a file that looks complete."""
+    written = []
+    real = Path.write_text
+
+    def record(path, *arguments, **options):
+        written.append(path)
+        return real(path, *arguments, **options)
+
+    monkeypatch.setattr(Path, "write_text", record)
+    installed(dirs)
+    saved = dirs[1] / "releases"
+    names = {Path(name).name for name in deploy["RELEASE_FILES"]}
+    assert not [path for path in written if saved in path.parents and path.name in names]
+    assert (saved / OLD / "compose.prod.yaml").is_file()
+
+
+class Stopped(Server):
+    """Ctrl-C reaches git and openssl too: they fail while the signal is pending."""
+
+    def __init__(self, at: str, **options) -> None:
+        super().__init__(**options)
+        self.at = at
+
+    def __call__(self, command, output=None):
+        if self.at and self.at in " ".join(command):
+            self.at = ""
+            os.kill(os.getpid(), signal.SIGINT)
+            return 1, ""
+        return super().__call__(command, output)
+
+
+@pytest.mark.parametrize(
+    "at",
+    ["git fetch", "git show origin/main", "merge-base", "git rev-parse", "git show 3"]
+    + ["-issuer", "-checkend", "openssl verify"],
+)
+def test_a_stop_during_git_or_openssl_is_reported_as_a_stop(dirs, capsys, at):
+    server = Stopped(at)
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "stopped by SIGINT" in errors and "was not changed" in errors
 
 
 def test_backups_are_private_and_only_the_latest_are_kept(dirs):

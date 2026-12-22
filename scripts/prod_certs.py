@@ -31,6 +31,9 @@ INSTALL = "/hooks/install-cert.sh"
 DOCKER_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
+# As in prod_deploy.py.
+EDGE_STOPPED = "edge.stopped"
+WAIT_SECONDS = 600
 
 Runner = Callable[[list[str]], int]
 
@@ -104,7 +107,8 @@ def _certificate(args: argparse.Namespace, compose: list[str], domain: str, run:
     # The edge serves the challenge files. A timer must not start one that a deploy or the
     # operator stopped; check and issue are run by hand, before the first deploy too.
     if args.action != "renew":
-        steps = [[*compose, "up", "--wait", "--detach", "--no-deps", "edge"]]
+        wait = ["--wait", "--wait-timeout", str(WAIT_SECONDS)]
+        steps = [[*compose, "up", *wait, "--detach", "--no-deps", "edge"]]
     elif run([*compose, "exec", "-T", "edge", "true"]):
         print("the edge is not running: nothing renewed. Start it, or run issue.")
         return 0
@@ -142,9 +146,18 @@ def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
         parser.error("prod.env not found or incomplete: run scripts/init_prod_env.py first")
 
     compose = _compose(args.config_dir, state, args.overlay, project)
+    stopped = state / EDGE_STOPPED
     with _lock(state) as held:
         if not held:
             print("FAIL: another deploy or certificate run holds the lock", file=sys.stderr)
+            return 1
+        # check and issue start the edge; renew never does.
+        if args.action != "renew" and stopped.exists():
+            print(
+                f"FAIL: a deploy left the edge stopped ({stopped}), so the app behind it was "
+                "not checked: run the deploy or rollback again first",
+                file=sys.stderr,
+            )
             return 1
         return _certificate(args, compose, domain, run)
 
