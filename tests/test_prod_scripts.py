@@ -1,6 +1,7 @@
 """Server setup and certificate scripts. No containers or network."""
 
 import ast
+import fcntl
 import os
 import stat
 import subprocess
@@ -65,28 +66,120 @@ def test_secrets_are_private_and_accepted_by_the_app(tmp_path, monkeypatch):
     # The user types these on the server.
     assert values(config / "openai.env") == {}
     assert values(config / "mail.env") == {}
+    template = (config / "mail.env").read_text()
+    for name in (
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_SECURITY",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+        "SMTP_TIMEOUT_SECONDS",
+        "EMAIL_LINK_BASE_URL",
+        "MAIL_POLL_SECONDS",
+    ):
+        assert f"# {name}=" in template, name
 
 
 def test_a_second_run_changes_nothing(tmp_path):
     config, state = initialize(tmp_path)
     (config / "openai.env").write_text("OPENAI_API_KEY=typed-by-the-user\n")
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    initialize(tmp_path, "other.example.test")
+    initialize(tmp_path)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+def files(folder: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def test_another_domain_is_refused(tmp_path):
+    initialize(tmp_path)
+    before = files(tmp_path)
+    with pytest.raises(ValueError, match=f"{DOMAIN}.*other.example.test"):
+        initialize(tmp_path, "other.example.test")
+    assert files(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["prod.env", "openai.env", "mail.env"])
+@pytest.mark.parametrize("bits", [0o644, 0o640, 0o400])
+def test_a_secret_file_with_another_mode_is_refused(tmp_path, name, bits):
+    config, _ = initialize(tmp_path)
+    (config / name).chmod(bits)
+    with pytest.raises(ValueError, match=f"{name} has mode {bits:o}"):
+        initialize(tmp_path)
+    assert mode(config / name) == bits
+
+
+@pytest.mark.parametrize("text", ["", "# only a comment\n", "DOMAIN=api.example.test\n"])
+def test_an_empty_or_cut_prod_env_is_named(tmp_path, text):
+    config = tmp_path / "config"
+    config.mkdir(mode=0o700)
+    (config / "prod.env").touch(mode=0o600)
+    (config / "prod.env").write_text(text)
+    with pytest.raises(ValueError, match="prod.env has no"):
+        initialize(tmp_path)
+    assert (config / "prod.env").read_text() == text
+    assert not (tmp_path / "state").exists()
 
 
 def test_the_edge_can_start_before_a_certificate_is_issued(tmp_path):
     _, state = initialize(tmp_path)
     assert (state / "edge" / "server_name.conf").read_text() == f"server_name {DOMAIN};\n"
-    assert mode(state / "tls" / "privkey.pem") == 0o600
+    assert mode(state / "tls" / "edge.pem") == 0o600
     subprocess.run(
-        ["openssl", "x509", "-noout", "-checkend", "3600", "-in", state / "tls" / "fullchain.pem"],
+        ["openssl", "x509", "-noout", "-checkend", "3600", "-in", state / "tls" / "edge.pem"],
         check=True,
         capture_output=True,
     )
     # nginx's unprivileged worker reads the challenge folder.
     assert mode(state / "acme") == 0o755
     assert mode(state / "letsencrypt") == 0o700
+
+
+def public_keys(pem: Path) -> tuple[bytes, bytes]:
+    """The public key the certificate names, and the one of the private key."""
+    certificate = ["openssl", "x509", "-noout", "-pubkey", "-in", pem]
+    key = ["openssl", "pkey", "-pubout", "-in", pem]
+    return tuple(
+        subprocess.run(command, check=True, capture_output=True).stdout
+        for command in (certificate, key)
+    )
+
+
+def test_the_placeholder_is_one_file_with_its_own_key(tmp_path):
+    """One file, renamed into place: there is never half a pair."""
+    _, state = initialize(tmp_path)
+    assert [path.name for path in (state / "tls").iterdir()] == ["edge.pem"]
+    certificate, key = public_keys(state / "tls" / "edge.pem")
+    assert certificate == key
+
+
+def test_a_rerun_refuses_an_unknown_mail_setting(tmp_path):
+    config, _ = initialize(tmp_path)
+    (config / "mail.env").write_text("SMTP_HOST=mail.example.test\nSMTP_PASWORD=local-fake\n")
+    with pytest.raises(ValueError, match="SMTP_PASWORD") as refused:
+        initialize(tmp_path)
+    assert "local-fake" not in str(refused.value)
+    (config / "mail.env").write_text("SSL_CERT_FILE=/etc/ssl/test.pem\nMAIL_POLL_SECONDS=2\n")
+    initialize(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "SMTP_PASSWORD local-fake",
+        "SMTP_PASSWORD: local-fake",
+        "SMTP_PASSWORD local-fake=",
+        "SMTP_PASSWORD",
+    ],
+)
+def test_a_malformed_mail_line_is_refused_without_its_value(tmp_path, line):
+    config, _ = initialize(tmp_path)
+    (config / "mail.env").write_text(f"# comment\n{line}\n")
+    with pytest.raises(ValueError, match="line 2") as refused:
+        initialize(tmp_path)
+    assert "local-fake" not in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -134,11 +227,15 @@ def run(tmp_path: Path, *arguments: str, failing: str | None = None) -> tuple[in
     return code, recorder.commands
 
 
+def starts(commands: list) -> list:
+    return [command for command in commands if "up" in command]
+
+
 def test_check_is_a_dry_run(tmp_path):
     code, commands = run(tmp_path, "check", "--agree-tos")
     assert code == 0
     (start, request) = commands
-    assert start[-5:] == ["up", "--wait", "--detach", "--no-deps", "edge"]
+    assert start[-7:-5] == ["up", "--wait"] and start[-3:] == ["--detach", "--no-deps", "edge"]
     assert "--dry-run" in request
     assert request[request.index("-d") + 1] == DOMAIN
 
@@ -152,14 +249,31 @@ def test_issue_installs_the_certificate_and_reloads_after_a_check(tmp_path):
     code, commands = run(tmp_path, "issue", "--agree-tos", "--email", "me@example.test")
     assert code == 0
     start, request, install, test, reload = commands
+    assert start[-1] == "edge" and "up" in start
     assert "--agree-tos" in request
     # certbot ignores a failing hook, so installing is its own step with its own exit code.
     assert "--deploy-hook" not in request
+    assert request[request.index("--email") + 1] == "me@example.test"
     assert install[-2:] == ["certbot", "/hooks/install-cert.sh"]
     assert "RENEWED_LINEAGE=/etc/letsencrypt/live/edge" in install
-    assert request[request.index("--email") + 1] == "me@example.test"
     assert test[-3:] == ["edge", "nginx", "-t"]
     assert reload[-4:] == ["edge", "nginx", "-s", "reload"]
+
+
+def test_a_renewal_never_starts_the_edge(tmp_path):
+    code, commands = run(tmp_path, "renew")
+    assert code == 0
+    assert starts(commands) == []
+    assert commands[0][-4:] == ["exec", "-T", "edge", "true"]
+    assert commands[-1][-4:] == ["edge", "nginx", "-s", "reload"]
+
+
+def test_a_stopped_edge_stays_stopped(tmp_path, capsys):
+    """Nothing could answer the challenge, so certbot does not run either."""
+    code, commands = run(tmp_path, "renew", failing="true")
+    assert code == 0
+    assert len(commands) == 1
+    assert "not running" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -172,6 +286,52 @@ def test_a_failed_step_stops_before_the_reload(tmp_path, failing, steps):
     assert not any("reload" in command for command in commands)
 
 
+def test_certificate_commands_name_the_project(tmp_path):
+    _, commands = run(tmp_path, "renew")
+    assert all(c[2:4] == ["--project-name", "fastapi-prod"] for c in commands)
+
+
+@pytest.mark.parametrize("action", [["check", "--agree-tos"], ["issue", "--agree-tos"], ["renew"]])
+def test_nothing_runs_while_a_deploy_holds_the_lock(tmp_path, capsys, action):
+    _, state = initialize(tmp_path)
+    with open(state / "deploy.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        code, commands = run(tmp_path, *action)
+    assert code != 0 and commands == []
+    assert "another" in capsys.readouterr().err
+
+
+def test_certificates_use_the_files_of_the_running_release(tmp_path):
+    """Not the checkout's: `issue` must not recreate the edge with another config."""
+    _, state = initialize(tmp_path)
+    (state / "release.env").write_text(f"APP_COMMIT={'a' * 40}\n")
+    saved = state / "releases" / ("a" * 40)
+    saved.mkdir(parents=True)
+    (saved / "compose.prod.yaml").touch()
+    _, commands = run(tmp_path, "issue", "--agree-tos")
+    assert commands[0][commands[0].index("-f") + 1] == str(saved / "compose.prod.yaml")
+
+
+def test_issue_can_replace_a_certificate_that_is_not_due(tmp_path):
+    _, commands = run(tmp_path, "issue", "--agree-tos", "--replace")
+    assert "--force-renewal" in commands[1] and "--keep-until-expiring" not in commands[1]
+
+
+@pytest.mark.parametrize("action", [("check",), ("issue",)])
+def test_certificates_do_not_start_an_edge_a_deploy_left_stopped(tmp_path, capsys, action):
+    """That would open an app that was not checked."""
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+    code, commands = run(tmp_path, *action, "--agree-tos")
+    assert code != 0 and not commands
+    assert "edge.stopped" in capsys.readouterr().err
+
+
+def test_the_certificate_edge_start_has_a_limit(tmp_path):
+    _, commands = run(tmp_path, "issue", "--agree-tos")
+    assert "--wait-timeout" in commands[0]
+
+
 def test_compose_reads_the_release_file_once_it_exists(tmp_path):
     _, state = initialize(tmp_path)
     _, commands = run(tmp_path, "renew")
@@ -181,19 +341,68 @@ def test_compose_reads_the_release_file_once_it_exists(tmp_path):
     assert str(state / "release.env") in commands[0]
 
 
-def test_certbot_hook_replaces_both_files(tmp_path):
+def pair(folder: Path, name: str) -> None:
+    folder.mkdir()
+    command = ["openssl", "req", "-x509", "-nodes", "-days", "1", "-subj", f"/CN={name}"]
+    command += ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]
+    command += ["-keyout", folder / "privkey.pem", "-out", folder / "fullchain.pem"]
+    subprocess.run(command, check=True, capture_output=True)
+
+
+def install(lineage: Path, target: Path, path: Path | None = None) -> int:
+    env = {**os.environ, "RENEWED_LINEAGE": str(lineage), "TLS_DIR": str(target)}
+    if path:
+        env["PATH"] = f"{path}{os.pathsep}{env['PATH']}"
+    command = ["sh", ROOT / "docker" / "edge" / "install-cert.sh"]
+    return subprocess.run(command, env=env, capture_output=True, check=False).returncode
+
+
+def installed_and_new(tmp_path: Path) -> tuple[Path, Path]:
     lineage, target = tmp_path / "lineage", tmp_path / "tls"
-    lineage.mkdir()
+    pair(lineage, "new")
+    pair(tmp_path / "before", "old")
     target.mkdir()
-    for name in ("fullchain.pem", "privkey.pem"):
-        (lineage / name).write_text(f"new {name}")
-        (target / name).write_text("old")
-    subprocess.run(
-        ["sh", ROOT / "docker" / "edge" / "install-cert.sh"],
-        check=True,
-        env={**os.environ, "RENEWED_LINEAGE": str(lineage), "TLS_DIR": str(target)},
+    old = tmp_path / "before"
+    (target / "edge.pem").write_bytes(
+        (old / "fullchain.pem").read_bytes() + (old / "privkey.pem").read_bytes()
     )
-    assert (target / "fullchain.pem").read_text() == "new fullchain.pem"
-    assert (target / "privkey.pem").read_text() == "new privkey.pem"
-    assert mode(target / "privkey.pem") == 0o600
-    assert sorted(path.name for path in target.iterdir()) == ["fullchain.pem", "privkey.pem"]
+    return lineage, target
+
+
+def test_certbot_hook_installs_one_file(tmp_path):
+    lineage, target = installed_and_new(tmp_path)
+    assert install(lineage, target) == 0
+    combined = (lineage / "fullchain.pem").read_bytes() + (lineage / "privkey.pem").read_bytes()
+    assert files(target) == {target / "edge.pem": combined}
+    assert mode(target / "edge.pem") == 0o600
+
+
+@pytest.mark.parametrize("broken", ["another key", "not a key", "not a certificate", "no key"])
+def test_a_bad_pair_is_refused_and_the_old_one_kept(tmp_path, broken):
+    lineage, target = installed_and_new(tmp_path)
+    if broken == "another key":
+        pair(tmp_path / "third", "third")
+        (tmp_path / "third" / "privkey.pem").replace(lineage / "privkey.pem")
+    elif broken == "not a key":
+        (lineage / "privkey.pem").write_text("cut\n")
+    elif broken == "not a certificate":
+        (lineage / "fullchain.pem").write_text("cut\n")
+    else:
+        (lineage / "privkey.pem").unlink()
+    before = files(target)
+    assert install(lineage, target) != 0
+    assert files(target) == before
+
+
+@pytest.mark.parametrize("tool", ["cat", "mv"])
+def test_an_install_whose_step_fails_keeps_the_old_one(tmp_path, tool):
+    """cat fails after writing everything: only `set -e` stops the rename."""
+    lineage, target = installed_and_new(tmp_path)
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    body = '/bin/cat "$@"\nexit 1\n' if tool == "cat" else "exit 1\n"
+    (shim / tool).write_text(f"#!/bin/sh\n{body}")
+    (shim / tool).chmod(0o755)
+    before = files(target)
+    assert install(lineage, target, shim) != 0
+    assert files(target) == before
