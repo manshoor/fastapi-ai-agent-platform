@@ -19,10 +19,12 @@ import sys
 import tempfile
 import time
 from contextlib import redirect_stderr
+from datetime import datetime
 from pathlib import Path
 from runpy import run_path
 
 import reh_checks
+import reh_clock
 import reh_config
 import reh_flow
 import reh_host
@@ -55,6 +57,10 @@ DEADLINE_SECONDS = 25 * 60
 # No commit of this repository.
 WRONG_COMMIT = "f" * 40
 ROWS_SECONDS = 60
+# restic calls a lock stale after 30 minutes.
+STALE_SECONDS = 30 * 60
+LOCK_AGE_SECONDS = STALE_SECONDS + 5 * 60
+LOCK_WAIT_SECONDS = 120
 LOAD_SAMPLE_SECONDS = 2
 RETRY_SECONDS = 10
 
@@ -407,6 +413,75 @@ def half_snapshot(current: Path) -> None:
         raise RehearsalError("the kept dump was not sent once it could be read")
 
 
+def old_lock(current: Path) -> None:
+    """A killed restic leaves a lock. Once it is old, the next backup must get through.
+
+    restic writes the lock itself, while the runner's clock is set back; nothing edits it.
+    """
+    step("a killed restic leaves a lock behind; the next backup still completes")
+    locks = reh_host.REPOSITORY_DIR / "locks"
+    if list(locks.iterdir()):
+        raise RehearsalError("the repository is locked before the case begins")
+
+    name = "rehearsal-locked-restic"
+    command = [*compose(), "--profile", "ops", "run", "--rm", "--no-deps", "-T"]
+    command += ["--name", name, "restic", "backup", "--stdin"]
+    with reh_clock.set_back(LOCK_AGE_SECONDS):
+        # It waits for input that never comes, holding its lock.
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as held:
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
+            while not list(locks.iterdir()):
+                if held.poll() is not None or time.monotonic() > deadline:
+                    held.kill()
+                    raise RehearsalError("restic never locked the repository")
+                time.sleep(0.5)
+            time.sleep(1)
+            sh("docker", "kill", "--signal", "KILL", name)
+    if len(list(locks.iterdir())) != 1:
+        raise RehearsalError("the killed restic did not leave exactly one lock")
+    check_lock_is_old(locks)
+
+    stamp = STATE_DIR / "backup.ok"
+    before = stamp.read_text()
+    must_run(current, "prod_backup.py", "run")
+    if stamp.read_text() == before:
+        raise RehearsalError("the backup did not stamp backup.ok")
+    if list((STATE_DIR / "backups" / "nightly").glob("*")):
+        raise RehearsalError("the dump was not sent")
+    newest = max(all_snapshots(current), key=lambda found: found["time"])
+    if "complete" not in newest.get("tags", []):
+        raise RehearsalError("the new snapshot is not tagged complete")
+
+
+def check_lock_is_old(locks: Path) -> None:
+    """By what restic reads from it, and by what restic does with it, on a copy."""
+    restic = [*compose(), "--profile", "ops", "run", "--rm", "--no-deps", "-T"]
+    (lock,) = locks.iterdir()
+    read = json.loads(sh(*restic, "restic", "cat", "lock", lock.name, "--no-lock"))
+    age = time.time() - datetime.fromisoformat(read["time"]).timestamp()
+    print(f"restic reads a lock {age / 60:.0f} minutes old, from host {read['hostname']}")
+    if age < STALE_SECONDS:
+        raise RehearsalError("the lock is not old")
+
+    # `unlock` removes only locks that restic calls stale.
+    copy = reh_host.WORK / "restic-probe"
+    shutil.copytree(reh_host.REPOSITORY_DIR, copy)
+    probe = ["--volume", f"{copy}:/probe", "--env", "RESTIC_REPOSITORY=/probe", "restic"]
+    print(sh(*restic, *probe, "unlock"), end="")
+    stale = not list((copy / "locks").iterdir())
+    shutil.rmtree(copy)
+    if not stale:
+        raise RehearsalError("restic does not treat the lock as stale")
+
+
+def all_snapshots(current: Path) -> list[dict]:
+    script = run_path(str(current / "scripts" / "prod_backup.py"))
+    run = reh_host.faked_run(script["_run"], Signature.ACCEPTED)
+    stack = script["open_stack"](CONFIG_DIR, run, PROJECT)
+    listed = script["restic"](stack, "snapshots", "--json", "--no-lock")
+    return json.loads(listed.strip().splitlines()[-1])
+
+
 def check_units(releases: reh_host.Releases) -> None:
     """systemd accepts the units, and what they start is where they say."""
     units = sorted((releases.work / "docker" / "systemd").glob("fastapi-*"))
@@ -677,6 +752,9 @@ def data(releases: reh_host.Releases) -> None:
     reh_flow.call("GET", "/api/v1/items", 401, token=token)
     reh_flow.check_data(account)
     print(f"Rows compared in {len(before)} tables")
+
+    # Last: it moves the clock.
+    old_lock(current)
 
 
 OPERATOR = "ops@example.com"

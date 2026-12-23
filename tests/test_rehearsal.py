@@ -6,6 +6,8 @@ import re
 import signal
 import socket
 import sys
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ FOLDER = ROOT / ".github" / "rehearsal"
 sys.path.insert(0, str(FOLDER))
 
 import reh_checks  # noqa: E402
+import reh_clock  # noqa: E402
 import reh_config  # noqa: E402
 import reh_flow  # noqa: E402
 import reh_host  # noqa: E402
@@ -363,3 +366,51 @@ def test_what_commands_write_to_stderr_is_captured():
     with reh_host.captured_errors() as found:
         os.system("echo from-a-command 1>&2")
     assert "from-a-command" in found[0]
+
+
+def _clock_calls(monkeypatch, fail: bool) -> list:
+    calls = []
+
+    def run(*command: str) -> str:
+        calls.append(command)
+        return "yes\n" if command[1] == "show" else ""
+
+    monkeypatch.setattr(reh_clock, "check_clock", lambda: calls.append(("checked",)))
+    with pytest.raises(ZeroDivisionError) if fail else nullcontext():
+        with reh_clock.set_back(2100, run):
+            calls.append(("inside",))
+            if fail:
+                1 / 0  # noqa: B018
+    return calls
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_the_clock_and_time_sync_come_back_however_the_case_ends(monkeypatch, fail):
+    monkeypatch.setattr(reh_clock.reh_host, "check_runner", lambda *a: None)
+    calls = _clock_calls(monkeypatch, fail)
+    after = calls[calls.index(("inside",)) + 1 :]
+    assert [c[0] for c in after] == ["date", "timedatectl", "checked"]
+    assert after[1] == ("timedatectl", "set-ntp", "true")
+    before = float(calls[calls.index(("inside",)) - 1][2].lstrip("@"))
+    assert float(after[0][2].lstrip("@")) - before == pytest.approx(2100, abs=5)
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}],
+)
+def test_the_clock_is_never_touched_off_the_runner(monkeypatch, environment):
+    monkeypatch.setattr(os, "environ", environment)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    calls = []
+    with pytest.raises(reh_host.RehearsalError):
+        with reh_clock.set_back(2100, lambda *c: calls.append(c)):
+            pass
+    assert calls == []
+
+
+def test_a_wrong_clock_is_noticed():
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC).timestamp()
+    reh_clock.compare("Wed, 23 Dec 2026 10:00:20 GMT", now)
+    with pytest.raises(reh_host.RehearsalError):
+        reh_clock.compare("Wed, 23 Dec 2026 10:35:00 GMT", now)
