@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from reh_host import DOMAIN, PROJECT, STATE_DIR, RehearsalError, sh
 
@@ -148,6 +149,11 @@ def check_outbound(compose: list[str]) -> None:
             raise RehearsalError(f"{service} {state} connect to the outside")
 
 
+class Peaks(NamedTuple):
+    memory: dict[str, float]
+    total: float  # all services at once
+
+
 class Usage:
     """Samples memory and disk of the production stack; keeps the peaks."""
 
@@ -188,12 +194,12 @@ class Usage:
             except (OSError, ValueError, KeyError):
                 continue
 
-    def peaks(self) -> dict[str, float]:
+    def peaks(self) -> Peaks:
         """Stop sampling, after one last sample."""
         self._done.set()
         self._thread.join()
         self._sample()
-        return self.memory
+        return Peaks(dict(self.memory), self.total)
 
 
 def memory_limits(containers: list[str]) -> dict[str, float]:
@@ -203,7 +209,7 @@ def memory_limits(containers: list[str]) -> dict[str, float]:
     return {name: float(limit) for name, limit in (line.split() for line in lines)}
 
 
-def sizing(one: dict, load: dict, limits: dict, load_total: float) -> str:
+def sizing(before: Peaks, load: Peaks, limits: dict[str, float]) -> str:
     """A table in Markdown: what to size the server by."""
     mib = UNITS["MiB"]
 
@@ -211,14 +217,20 @@ def sizing(one: dict, load: dict, limits: dict, load_total: float) -> str:
         return f"{values[name] / mib:.0f}" if name in values else "-"
 
     lines = ["### Memory of the production stack (MiB)", ""]
-    lines += ["| Service | peak, one user | peak, 20 users | configured limit |"]
+    lines += ["| Service | peak, whole rehearsal before the load | peak, 20 users | limit |"]
     lines += ["|---|---:|---:|---:|"]
     lines += [
-        f"| {name} | {cell(one, name)} | {cell(load, name)} | {cell(limits, name)} |"
+        f"| {name} | {cell(before.memory, name)} | {cell(load.memory, name)} |"
+        f" {cell(limits, name)} |"
         for name in sorted(limits)
     ]
-    lines += [f"| all at once, 20 users |  | {load_total / mib:.0f} |  |"]
-    lines += [f"| sum of the limits |  |  | {sum(limits.values()) / mib:.0f} |"]
+    lines += [f"| all at once | {before.total / mib:.0f} | {load.total / mib:.0f} |  |"]
+    lines += [f"| sum of the limits |  |  | {sum(limits.values()) / mib:.0f} |", ""]
+    largest = max(before.total, load.total) / mib
+    lines += [f"- Size by the larger figure, {largest:.0f} MiB, not by the load's."]
+    lines += ["- The columns cover different periods: do not compare them."]
+    lines += ["- Peaks are samples of `docker stats`: short spikes can be missed."]
+    lines += ["- The limits leave out the one-shot containers: migrate, restic, certbot."]
     return "\n".join(lines) + "\n"
 
 

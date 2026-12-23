@@ -305,6 +305,79 @@ def set_up_backups() -> None:
         file.write(f"RESTIC_REPOSITORY=/rehearsal/repo\nRESTIC_PASSWORD={password}\n")
 
 
+def check_backup_mount() -> None:
+    """restic reads the dumps and cannot change them, with no capability."""
+    script = "grep CapEff /proc/self/status; touch /backups/probe 2>&1 || true"
+    command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T"]
+    output = sh(*compose(), *command, "--entrypoint", "sh", "restic", "-c", script)
+    print(output, end="")
+    if "0000000000000000" not in output or "Read-only file system" not in output:
+        raise RehearsalError("/backups is writable, or restic holds capabilities")
+
+
+def backup_fails(current: Path, why: str) -> None:
+    """A run that fails at the upload: the newest dump stays and nothing is stamped."""
+    stamp = STATE_DIR / "backup.ok"
+    before = stamp.read_text() if stamp.exists() else ""
+    code, errors = server_script(current, "prod_backup.py", "run")
+    if not code or "not uploaded, kept" not in errors:
+        raise RehearsalError(f"the upload did not fail: {why}")
+    if not list((STATE_DIR / "backups" / "nightly").glob("*")):
+        raise RehearsalError(f"a failed upload removed its dump: {why}")
+    if (stamp.read_text() if stamp.exists() else "") != before:
+        raise RehearsalError(f"a failed upload was stamped as done: {why}")
+
+
+def half_snapshot(current: Path) -> None:
+    """The newest snapshot lacks its dump, as after a failed upload: it is never restored."""
+    nightly = STATE_DIR / "backups" / "nightly"
+    repository = reh_host.REPOSITORY_DIR / "snapshots"
+    complete = (STATE_DIR / "backup.ok").read_text().strip()
+
+    repository.chmod(0o500)
+    backup_fails(current, "the repository takes no snapshot")
+    repository.chmod(0o700)
+    (folder,) = nightly.glob("*")
+    # With the database down there is no newer dump: only this one is sent, without the
+    # file restic cannot read.
+    (folder / "app.dump").chmod(0)
+    sh(*compose(), "stop", "db")
+    backup_fails(current, "restic cannot read the dump")
+    sh(*compose(), "start", "db")
+    reh_flow.wait_until_ready()
+
+    script = run_path(str(current / "scripts" / "prod_backup.py"))
+    run = reh_host.faked_run(script["_run"], Signature.ACCEPTED)
+    stack = script["open_stack"](CONFIG_DIR, run, PROJECT)
+    listed = script["restic"](stack, "snapshots", "--json")
+    snapshots = json.loads(listed.strip().splitlines()[-1])
+    newest = max(snapshots, key=lambda found: found["time"])
+    if "complete" in newest.get("tags", []) or not newest["paths"][0].endswith(folder.name):
+        raise RehearsalError("the newest snapshot is not the unfinished one")
+
+    def fetched(snapshot: str) -> str:
+        target = script["fetch_snapshot"](stack, stack.current, snapshot)
+        return script["read_manifest"](target)["created"]
+
+    if fetched("latest") != complete:
+        raise RehearsalError("`latest` is not the last complete backup")
+    must_run(current, "prod_restore_test.py")
+    # Named outright, restic ignores the tag: the manifest check has to refuse it.
+    try:
+        fetched(newest["id"])
+    except script["DeployError"] as error:
+        if "does not match its manifest" not in str(error):
+            raise RehearsalError(f"the unfinished snapshot: {error}") from None
+    else:
+        raise RehearsalError("the unfinished snapshot would be restored")
+    script["empty_folder"](stack.state / "restore")
+
+    (folder / "app.dump").chmod(0o600)
+    must_run(current, "prod_backup.py", "run")
+    if list(nightly.glob("*")) or (STATE_DIR / "backup.ok").read_text().strip() == complete:
+        raise RehearsalError("the kept dump was not sent once it could be read")
+
+
 def check_units(releases: reh_host.Releases) -> None:
     """systemd accepts the units, and what they start is where they say."""
     units = sorted((releases.work / "docker" / "systemd").glob("fastapi-*"))
@@ -464,7 +537,7 @@ def release(releases: reh_host.Releases) -> None:
     reh_flow.check_data(account)
 
     stop_signals(releases, account)
-    one_user = dict(usage.peaks())
+    before_load = usage.peaks()
 
     step("light load: 20 users for a minute")
     loaded = light_load()
@@ -477,7 +550,7 @@ def release(releases: reh_host.Releases) -> None:
     ids = sh(*compose(), "ps", "--quiet", *reh_checks.SERVICES).split()
     images = sh("docker", "inspect", "--format", "{{.Image}}", *ids).split()
     limits = reh_checks.memory_limits(ids)
-    summarize(reh_checks.sizing(one_user, loaded.memory, limits, loaded.total))
+    summarize(reh_checks.sizing(before_load, loaded.peaks(), limits))
     disk = max(usage.disk, loaded.disk)
     summarize(reh_checks.disk_use(disk, sorted(set(images))))
 
@@ -503,15 +576,19 @@ def data(releases: reh_host.Releases) -> None:
     # restic can upload data but not the snapshot. Root without capabilities obeys modes.
     snapshots = reh_host.REPOSITORY_DIR / "snapshots"
     snapshots.chmod(0o500)
-    code, _ = server_script(current, "prod_backup.py", "run")
+    backup_fails(current, "the repository takes no snapshot")
     snapshots.chmod(0o700)
-    if not code or len(list(nightly.glob("*"))) != 1 or (STATE_DIR / "backup.ok").exists():
+    if len(list(nightly.glob("*"))) != 1:
         raise RehearsalError("a failed upload did not keep its dump")
     must_run(current, "prod_backup.py", "run")
     if not (STATE_DIR / "backup.ok").is_file():
         raise RehearsalError("the backup left no backup.ok")
     if list(nightly.glob("*")):
         raise RehearsalError("an uploaded dump was left on the server")
+    check_backup_mount()
+
+    step("an unfinished snapshot is never restored")
+    half_snapshot(current)
     must_run(current, "prod_backup.py", "prune")
 
     step("restore test")

@@ -302,8 +302,13 @@ def test_the_load_fails_when_requests_fail():
             reh_load.check(good | wrong)
 
 
-def test_the_sizing_table_shows_limits_beside_the_peaks():
+def test_the_sizing_table_shows_both_periods_and_their_limits():
     mib = 1024**2
-    table = reh_checks.sizing({"api": 144 * mib}, {"api": 300 * mib}, {"api": 768 * mib}, 900 * mib)
+    peaks = reh_checks.Peaks({"api": 144 * mib}, 941 * mib)
+    load = reh_checks.Peaks({"api": 300 * mib}, 900 * mib)
+    table = reh_checks.sizing(peaks, load, {"api": 768 * mib})
+    assert "whole rehearsal before the load" in table
     assert "| api | 144 | 300 | 768 |" in table
+    assert "| all at once | 941 | 900 |  |" in table
     assert "| sum of the limits |  |  | 768 |" in table
+    assert "one-shot" in table and "sample" in table and "941 MiB" in table
