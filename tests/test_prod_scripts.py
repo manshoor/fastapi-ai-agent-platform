@@ -65,7 +65,8 @@ def test_secrets_are_private_and_accepted_by_the_app(tmp_path, monkeypatch):
     AISettings(**settings)
     # The user types these on the server.
     assert values(config / "openai.env") == {}
-    assert values(config / "mail.env") == {}
+    # The one live line: a slower confirmation than this delivers codes that never work.
+    assert values(config / "mail.env") == {"SMTP_TIMEOUT_SECONDS": "30"}
     template = (config / "mail.env").read_text()
     for name in (
         "SMTP_HOST",
@@ -74,7 +75,6 @@ def test_secrets_are_private_and_accepted_by_the_app(tmp_path, monkeypatch):
         "SMTP_USERNAME",
         "SMTP_PASSWORD",
         "SMTP_FROM",
-        "SMTP_TIMEOUT_SECONDS",
         "EMAIL_LINK_BASE_URL",
         "MAIL_POLL_SECONDS",
     ):
@@ -460,3 +460,8 @@ def test_a_killed_install_keeps_the_old_one_and_can_be_repeated(tmp_path, tool):
     assert (target / "edge.pem").read_bytes() == before
     assert install(lineage, target) == 0
     assert list(files(target)) == [target / "edge.pem"]
+
+
+def test_the_written_mail_env_names_only_known_settings(tmp_path):
+    setup = run_path(str(SCRIPTS / "init_prod_env.py"))
+    assert setup["unknown_mail_names"](setup["MAIL_TEMPLATE"]) == []
