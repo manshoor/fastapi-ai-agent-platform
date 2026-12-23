@@ -53,6 +53,7 @@ class Server:
         self.failing = [failing] if isinstance(failing, str) else list(failing or [])
         self.dirty = ""
         self.compose_version = "2.40.0"
+        self.gh_version = "gh version 2.68.0 (2025-03-05)"
         self.issuer = "issuer=C=US, O=Let's Encrypt, CN=E7"
         # A container of this service runs another image than the release names.
         self.wrong_service = ""
@@ -107,6 +108,8 @@ class Server:
         if "imagetools" in command:
             image, commit = command[4].rsplit(":sha-", 1)
             return digest(image, commit) + "\n"
+        if command[:2] == ["gh", "--version"]:
+            return self.gh_version + "\n"
         if line.startswith("docker version"):
             return "29.1.0\n"
         if command[:2] == ["openssl", "x509"]:
@@ -484,6 +487,34 @@ def test_an_old_compose_is_refused(dirs):
     server.compose_version = "2.29.7"
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("imagetools")
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["gh version 2.45.0 (2025-07-18 Ubuntu 2.45.0-1ubuntu0.3)", "gh version 2.67.9 (x)", ""],
+)
+@pytest.mark.parametrize("command", ["deploy", "rollback"])
+def test_a_gh_that_cannot_verify_is_refused_before_anything_changes(dirs, capsys, command, version):
+    """Ubuntu's own gh has no `attestation`; before 2.68 it lacks `--source-digest`."""
+    installed(dirs)
+    server = Server(head=NEW if command == "deploy" else OLD)
+    server.gh_version = version
+    assert act(dirs, server, command, NEW if command == "deploy" else OLD) != 0
+    for changed in ("imagetools", " pull", " stop ", " up ", "pg_dump"):
+        assert not server.ran(changed)
+    errors = capsys.readouterr().err
+    assert "gh 2.68 or newer" in errors and "docs/production.md" in errors
+
+
+def test_a_missing_gh_says_what_to_install(dirs, capsys):
+    class NoGh(Server):
+        def __call__(self, command, output=None):
+            if command[0] == "gh":
+                raise deploy["DeployError"]("cannot run gh: No such file or directory")
+            return super().__call__(command, output)
+
+    assert act(dirs, NoGh(), "deploy", NEW) != 0
+    assert "gh 2.68 or newer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["openai.env", "mail.env"])

@@ -74,6 +74,12 @@ ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
 MIN_ENGINE = (25, 0)
 MIN_COMPOSE = (2, 30)
+# The first `gh attestation verify` with `--source-ref` and `--source-digest`.
+MIN_GH = (2, 68)
+GH_NEEDED = (
+    "gh 2.68 or newer is needed: install it from GitHub's apt repository, not Ubuntu's "
+    "(docs/production.md)"
+)
 MIN_FREE_BYTES = 5 * 1024**3
 KEPT_BACKUPS = 5
 # Ctrl-C, `kill` and a dropped SSH session.
@@ -447,7 +453,18 @@ class _Deployer:
 
     # Checks
 
+    def _check_gh(self) -> None:
+        """Images are verified with it, so an old one must fail before any step."""
+        try:
+            text = self._ok(["gh", "--version"])
+        except DeployError as error:
+            raise DeployError(f"{error}. {GH_NEEDED}") from None
+        found = re.match(r"gh version (\d+)\.(\d+)", text)
+        if not found or (int(found[1]), int(found[2])) < MIN_GH:
+            raise DeployError(GH_NEEDED)
+
     def _check_host(self) -> None:
+        self._check_gh()
         for name, command, minimum in (
             ("Docker Engine", ["docker", "version", "--format", "{{.Server.Version}}"], MIN_ENGINE),
             ("Docker Compose", ["docker", "compose", "version", "--short"], MIN_COMPOSE),
