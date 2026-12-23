@@ -382,7 +382,7 @@ def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
         else:
             # Never during a restore test, which reads the repository. A long test makes
             # the prune wait, not the nightly backup.
-            with _waiting_lock(stack.state / "restore-test.lock"):
+            with _waiting_lock(stack.state / "restore-test.lock", LONG_WAIT_SECONDS):
                 with _waiting_lock(stack.state / "backup.lock"):
                     _prune(stack)
     except (DeployError, OSError, ValueError) as error:
