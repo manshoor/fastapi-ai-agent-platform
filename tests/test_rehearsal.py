@@ -3,6 +3,7 @@
 import ast
 import re
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import reh_checks  # noqa: E402
 import reh_config  # noqa: E402
 import reh_flow  # noqa: E402
 import reh_host  # noqa: E402
+import reh_relay  # noqa: E402
 import reh_signal  # noqa: E402
 
 PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
@@ -257,3 +259,28 @@ def test_a_run_that_ends_before_its_switch_is_a_failure(tmp_path):
     command = [sys.executable, "-c", "print('done')"]
     with pytest.raises(reh_host.RehearsalError):
         reh_signal.interrupt(command, tmp_path / "never", signal.SIGTERM)
+
+
+@pytest.mark.parametrize(
+    ("listing", "taken"),
+    [
+        ("nobody", False),
+        ('tcp LISTEN 0 4096 127.0.0.2:443 0.0.0.0:* users:(("outbound-proxy",pid=1,fd=4))', True),
+        ("tcp TIME-WAIT 0 0 10.0.0.1:443 10.0.0.2:5000", False),
+    ],
+)
+def test_a_runner_that_holds_the_https_port_is_recognised(listing, taken):
+    assert reh_relay.holds_https(listing) is taken
+
+
+def test_the_relay_passes_both_directions_through():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        relay = reh_relay.start(("127.0.0.1", 0), server.getsockname())
+        with socket.create_connection(relay, timeout=5) as client:
+            upstream, _ = server.accept()
+            with upstream:
+                client.sendall(b"ping")
+                assert upstream.recv(4) == b"ping"
+                upstream.sendall(b"pong")
+            assert client.recv(4) == b"pong"
+            assert client.recv(4) == b""

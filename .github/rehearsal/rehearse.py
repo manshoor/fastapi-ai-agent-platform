@@ -26,6 +26,7 @@ import reh_checks
 import reh_config
 import reh_flow
 import reh_host
+import reh_relay
 import reh_signal
 from reh_host import (
     CERTS,
@@ -134,6 +135,17 @@ def set_up_server(releases: reh_host.Releases) -> None:
             f"SMTP_SECURITY=starttls\nSMTP_USERNAME={reh_host.SMTP_USER}\n"
             f"SMTP_PASSWORD={password}\n"
         )
+
+
+def use_relay() -> None:
+    """This runner holds 443 itself: publish the edge on the test client's address."""
+    with (CONFIG_DIR / "prod.env").open("a") as file:
+        file.write(f"PROD_HTTPS_PORT={reh_checks.GATEWAY}:443\n")
+    reh_relay.start(("127.0.0.1", 443), (reh_checks.GATEWAY, 443))
+    summarize(
+        "**This runner already held port 443**, so HTTPS was published on one address and "
+        "relayed from 127.0.0.1. Publishing 443 on every address is not proven by this job."
+    )
 
 
 def check_overlay(stack: Path) -> None:
@@ -416,12 +428,8 @@ def release(releases: reh_host.Releases) -> None:
 
     step("ports, client addresses and outbound access")
     reh_checks.check_ports()
-    server = reh_checks.make_client()
-    try:
-        reh_checks.check_client_address(compose())
-        reh_checks.check_outbound(compose())
-    finally:
-        server.terminate()
+    reh_checks.check_client_address(compose())
+    reh_checks.check_outbound(compose())
 
     ids = sh(*compose(), "ps", "--quiet", *reh_checks.SERVICES).split()
     images = sh("docker", "inspect", "--format", "{{.Image}}", *ids).split()
@@ -595,6 +603,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1 or argv[0] not in SCENARIOS:
         print(f"usage: rehearse.py {{{','.join(SCENARIOS)}}}", file=sys.stderr)
         return 2
+    client = None
     try:
         reh_host.check_runner(dict(os.environ), os.getuid())
         reh_host.check_python(sys.version_info)
@@ -606,6 +615,8 @@ def main(argv: list[str]) -> int:
         if argv[0] == "release":
             step("a published signature")
             check_real_signature()
+
+        client = reh_checks.make_client()
 
         step("releases, their images and a local ghcr.io")
         reh_host.pull_fakes()
@@ -620,6 +631,8 @@ def main(argv: list[str]) -> int:
         for name in OVERLAYS:
             check_overlay(releases.work / name)
         start_fakes()
+        if reh_relay.holds_https(reh_host.web_sockets()):
+            use_relay()
         issue_certificate(releases)
 
         SCENARIOS[argv[0]](releases)
@@ -631,6 +644,8 @@ def main(argv: list[str]) -> int:
             raise
         return 1
     finally:
+        if client:
+            client.terminate()
         summarize(SUMMARY)
     shutil.rmtree(WORK / "build", ignore_errors=True)
     print(f"REHEARSAL PASS: {argv[0]}")
