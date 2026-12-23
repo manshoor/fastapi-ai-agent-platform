@@ -1423,6 +1423,8 @@ def test_a_stop_signal_removes_the_run_container(tmp_path, monkeypatch):
     command = deploy["_limited"](["docker", "compose", "run", "--rm", "restic", "backup"])
     limiter = subprocess.Popen(command, start_new_session=True)
     awaited(log, "compose run")
+    # Twice: systemd signals the whole unit, and the script passes its own stop on.
+    limiter.terminate()
     limiter.terminate()
     assert limiter.wait(20) == 143
     assert "stop --time 20 left-over" in log.read_text()

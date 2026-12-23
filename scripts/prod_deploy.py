@@ -116,13 +116,15 @@ class Stopped(BaseException):
     pass
 
 
-def stop(number, frame):
-    raise Stopped
-
-
 def ignore():
     for each in (signal.SIGTERM, signal.SIGINT):
         signal.signal(each, signal.SIG_IGN)
+
+
+def stop(number, frame):
+    # At once: the unit and the script both send one, and the second must not end this.
+    ignore()
+    raise Stopped
 
 
 command = sys.argv[2:]
