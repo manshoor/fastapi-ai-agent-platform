@@ -294,3 +294,23 @@ def test_edge_logs_no_query_strings_or_headers():
     (log_format,) = re.findall(r"log_format edge (.*?);", EDGE.read_text(), re.DOTALL)
     assert "$request_uri" not in log_format and "$http_" not in log_format
     assert '"$request ' not in log_format and "$args" not in log_format
+
+
+def test_a_migration_cannot_be_left_half_applied():
+    """A deploy that fails or is killed in `migrate` leaves the schema as it was. That holds
+    while all pending revisions run in one transaction and none leaves it."""
+    migrations = Path(__file__).parents[1] / "migrations"
+    environment = (migrations / "env.py").read_text()
+    assert "with context.begin_transaction():" in environment
+    assert "transaction_per_migration" not in environment
+    for revision in (migrations / "versions").glob("*.py"):
+        text = revision.read_text()
+        for escape in ("autocommit_block", "CONCURRENTLY", "postgresql_concurrently", "COMMIT"):
+            assert escape not in text, f"{revision.name}: {escape}"
+
+
+@pytest.mark.parametrize("name", ["compose.prod.yaml", "compose.restore-test.yaml"])
+def test_the_database_is_healthy_only_when_it_listens_on_tcp(name):
+    """While it initialises, PostgreSQL runs a temporary server on its socket only."""
+    stack = yaml.safe_load((Path(__file__).parents[1] / name).read_text())
+    assert "-h 127.0.0.1" in stack["services"]["db"]["healthcheck"]["test"][-1]

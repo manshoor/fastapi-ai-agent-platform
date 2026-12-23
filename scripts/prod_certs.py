@@ -20,6 +20,10 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from runpy import run_path
+
+# For the time limits: one table for every script.
+deploy = run_path(str(Path(__file__).with_name("prod_deploy.py")))
 
 ROOT = Path(__file__).resolve().parents[1]
 STACK = ROOT / "compose.prod.yaml"
@@ -45,6 +49,7 @@ def _docker_environment() -> dict[str, str]:
 
 
 def _run(command: list[str]) -> int:
+    command = deploy["_limited"](command)
     return subprocess.run(command, check=False, env=_docker_environment()).returncode
 
 

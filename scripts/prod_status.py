@@ -7,7 +7,7 @@
     containers    every long-running service runs and is not unhealthy
     mail          refused recipients in the mailer's log of the last 24 hours
     site          /health/ready through the edge, certificate checked
-    host          certificate days, last backup, last restore test, free disk
+    host          certificate days, last backup, prune and restore test, free disk
 
 One mail when a problem starts, one a day while it lasts, one when it clears. It is sent
 with the SMTP settings of mail.env to ALERT_TO in status.env. After a run with no problem,
@@ -45,8 +45,11 @@ NETWORK_SECONDS = 15
 CERTIFICATE_DAYS = 21
 BACKUP_HOURS = 26
 RESTORE_TEST_DAYS = 8
+PRUNE_DAYS = 8
 MIN_FREE_BYTES = 10 * 1024**3
 REPEAT_SECONDS = 86400
+# Longer than any deploy or restore should hold the lock.
+LOCK_SECONDS = 3600
 # Problems only these Docker checks can see: kept as they were while the checks are skipped.
 DOCKER_KEYS = ("app", "container-", "mail-", "rewrite", "events-")
 
@@ -94,13 +97,17 @@ def _application(stack) -> dict[str, str]:
 
 
 def _containers(stack) -> dict[str, str]:
-    code, text = _compose(stack, "ps", "--all", "--format", "{{.Service}} {{.State}} {{.Health}}")
+    code, text = _compose(
+        stack, "ps", "--all", "--format", "{{.Name}} {{.Service}} {{.State}} {{.Health}}"
+    )
     if code:
         return {"container-list": "cannot list the containers: is Docker running?"}
     found = {}
     for line in text.splitlines():
-        service, state, health = [*line.split(), "", ""][:3]
-        found[service] = (state, health)
+        name, service, state, health = [*line.split(), "", "", ""][:4]
+        # `--all` lists the containers of `compose run` too.
+        if f"-{service}-run-" not in name:
+            found[service] = (state, health)
     return {
         f"container-{service}": f"{service} is {' '.join(found.get(service, ('missing',))).strip()}"
         for service in LONG_RUNNING
@@ -158,6 +165,13 @@ def _host_checks(state: Path, run, now: float) -> dict[str, str]:
         RESTORE_TEST_DAYS * 86400,
         "restore-test",
         f"no restore test passed in {RESTORE_TEST_DAYS} days",
+        now,
+    )
+    problems |= _age_problem(
+        state / "prune.ok",
+        PRUNE_DAYS * 86400,
+        "prune",
+        f"no prune of the backups passed in {PRUNE_DAYS} days",
         now,
     )
     free = shutil.disk_usage(state).free
@@ -219,6 +233,19 @@ def _report(config: Path, state: Path, domain: str, problems: dict, now: float, 
     return True
 
 
+def _long_held(state: Path, held: bool, now: float) -> dict[str, str]:
+    """Timed from the first run that found it held: a hung step raises nothing else."""
+    since = state / "lock.since"
+    if not held:
+        since.unlink(missing_ok=True)
+        return {}
+    if not since.exists():
+        since.write_text(f"{now}\n")
+    if now - float(since.read_text()) <= LOCK_SECONDS:
+        return {}
+    return {"lock": "deploy.lock is held for over an hour: a deploy or restore is stuck"}
+
+
 def check(config: Path, run, site, project: str, now: float) -> tuple[dict[str, str], bool]:
     """The problems, and whether the Docker checks were skipped."""
     env = deploy["_read_env"](config / "prod.env")
@@ -226,6 +253,7 @@ def check(config: Path, run, site, project: str, now: float) -> tuple[dict[str, 
     skipped = _lock_held(state)
     problems = {}
     steps = [("host", lambda: _host_checks(state, run, now))]
+    steps += [("lock", lambda: _long_held(state, skipped, now))]
     if not skipped:
         steps += [("docker", lambda: _docker_checks(config, run, project))]
         steps += [("site", lambda: site(domain))]

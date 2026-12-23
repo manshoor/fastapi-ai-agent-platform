@@ -162,3 +162,83 @@ def test_the_test_stack_shares_nothing_with_the_live_one():
     for name, body in test["services"].items():
         assert "ports" not in body and "container_name" not in body, name
     assert test["services"]["restic"]["image"] == live["services"]["restic"]["image"]
+
+
+def test_the_prune_waits_for_the_restore_test_and_the_backup_does_not(dirs, monkeypatch):  # noqa: F811
+    """After downtime the timers catch up together. A long test must not fail the backup."""
+    locks = {}
+    real = weekly["backup"]["_waiting_lock"]
+
+    def looking(path, *arguments):
+        locks.setdefault(name, []).append(path.name)
+        return real(path, *arguments)
+
+    # run_path hands out a copy of a script's globals: both are patched.
+    monkeypatch.setitem(weekly["backup"], "_waiting_lock", looking)
+    monkeypatch.setitem(weekly["backup"]["main"].__globals__, "_waiting_lock", looking)
+    (dirs[0] / "restic.env").write_text("RESTIC_REPOSITORY=r\nRESTIC_PASSWORD=local-fake\n")
+    name = "test"
+    act(dirs, Weekly(dirs[1]))
+    for name in ("prune", "run"):
+        weekly["backup"]["main"](["--config-dir", str(dirs[0]), name], Weekly(dirs[1]))
+    assert locks["test"] == ["restore-test.lock"]
+    assert locks["prune"] == ["restore-test.lock", "backup.lock"]
+    assert locks["run"][0] == "backup.lock" and "restore-test.lock" not in locks["run"]
+
+
+def test_a_hang_up_still_cleans_up(dirs, monkeypatch):  # noqa: F811
+    """A dropped SSH session."""
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+
+    class Hung(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "up" in command:
+                os.kill(os.getpid(), signal.SIGHUP)
+            return super().__call__(command, output, stdin)
+
+    def unhandled(number, frame):
+        raise AssertionError("SIGHUP was not handled")
+
+    before = signal.signal(signal.SIGHUP, unhandled)
+    try:
+        server = Hung(dirs[1])
+        with pytest.raises(SystemExit):
+            act(dirs, server)
+        assert "down --volumes" in server.lines()[-1]
+        assert not (dirs[1] / "restore-test").exists()
+        assert signal.getsignal(signal.SIGHUP) == unhandled
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_a_second_signal_does_not_cut_the_clean_up(dirs, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+
+    sent = []
+
+    class Twice(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "up" in command:
+                sent.append(signal.SIGTERM)
+                os.kill(os.getpid(), signal.SIGTERM)
+            # The clean-up at the end, not the one that starts a run.
+            if "down" in command and sent:
+                sent.append(signal.SIGHUP)
+                os.kill(os.getpid(), signal.SIGHUP)
+            return super().__call__(command, output, stdin)
+
+    def unhandled(number, frame):
+        raise AssertionError("not handled")
+
+    before = {n: signal.signal(n, unhandled) for n in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        server = Twice(dirs[1])
+        with pytest.raises(SystemExit):
+            act(dirs, server)
+        assert sent == [signal.SIGTERM, signal.SIGHUP]
+        # The throwaway database still went.
+        assert "down --volumes" in server.lines()[-1]
+        assert not (dirs[1] / "restore-test").exists()
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
