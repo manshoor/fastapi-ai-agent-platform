@@ -50,6 +50,11 @@ ACME = "https://pebble:14000/dir"
 UNSIGNED = "cannot read the signed build record"
 REAL_TRIES = 3
 LOCK_SECONDS = 900
+# Under the job's 30 minutes, with room for the steps before and the logs after.
+DEADLINE_SECONDS = 25 * 60
+# No commit of this repository.
+WRONG_COMMIT = "f" * 40
+ROWS_SECONDS = 60
 LOAD_SAMPLE_SECONDS = 2
 RETRY_SECONDS = 10
 
@@ -98,8 +103,9 @@ def step(name: str) -> None:
 # Setting the server up
 
 
-def check_real_signature() -> None:
-    """The unchanged verification of a published image, before ghcr.io is redirected."""
+def check_real_signature(token: str) -> None:
+    """The unchanged verification of a published image, before ghcr.io is redirected:
+    it passes for its commit and refuses another."""
     script = run_path(str(CHECKOUT / "scripts" / "prod_deploy.py"))
     with tempfile.TemporaryDirectory() as folder:
         settings = f"DOMAIN={DOMAIN}\nPROD_STATE_DIR={folder}\n"
@@ -107,7 +113,7 @@ def check_real_signature() -> None:
         parts = (script["_run"], script["_fetch"], PROJECT)
         deployer = script["_Deployer"](Path(folder), *parts)
         # The script's own download and `gh` call; only the request gets the token.
-        with reh_host.with_token(os.environ["GH_TOKEN"]):
+        with reh_host.with_token(token):
             for attempt in range(1, REAL_TRIES + 1):
                 try:
                     pin = deployer._verified(script["IMAGE"], reh_host.PUBLISHED)
@@ -116,7 +122,27 @@ def check_real_signature() -> None:
                     if attempt == REAL_TRIES:
                         raise RehearsalError(f"the real signature check failed: {error}") from None
                     time.sleep(RETRY_SECONDS)
-    print(f"Verified for real: {pin.image}")
+            print(f"Verified for real: {pin.image}")
+            check_wrong_commit(script, Path(folder))
+
+
+def check_wrong_commit(script: dict, config: Path) -> None:
+    """The published image under another commit's tag, as if retagged: `gh` refuses."""
+
+    def run(command: list[str], *rest):
+        if command[:4] == ["docker", "buildx", "imagetools", "inspect"]:
+            command = [part.replace(WRONG_COMMIT, reh_host.PUBLISHED) for part in command]
+        return script["_run"](command, *rest)
+
+    deployer = script["_Deployer"](config, run, script["_fetch"], PROJECT)
+    try:
+        deployer._verified(script["IMAGE"], WRONG_COMMIT)
+    except script["DeployError"] as error:
+        if f"--source-digest {WRONG_COMMIT}" not in str(error):
+            raise RehearsalError(f"refused, but not by the signature check: {error}") from None
+    else:
+        raise RehearsalError("an image was accepted for a commit it was not built from")
+    print("Refused for real: the same image under another commit")
 
 
 def set_up_server(releases: reh_host.Releases) -> None:
@@ -190,17 +216,18 @@ def issue_certificate(releases: reh_host.Releases) -> None:
 
 
 def deploy(releases: reh_host.Releases, name: str, **options) -> tuple[int, str]:
-    """Run the release's own prod_deploy.py. `options`: action, signature."""
+    """Run the release's own prod_deploy.py. `options`: action, signature, log."""
     commit = releases.checkout(name)
     script = run_path(str(releases.work / "scripts" / "prod_deploy.py"))
     signature = options.get("signature", Signature.ACCEPTED)
-    run = reh_host.faked_run(script["_run"], signature)
+    run = reh_host.faked_run(script["_run"], signature, options.get("log"))
     arguments = [options.get("action", "deploy"), commit]
     errors = io.StringIO()
-    with redirect_stderr(errors):
+    with reh_host.captured_errors() as commands, redirect_stderr(errors):
         code = script["main"](arguments, run, reh_host.fake_fetch, PROJECT)
     print(reh_host.scrub(errors.getvalue()), end="", flush=True)
-    return code, errors.getvalue()
+    # The script's own words, then what its commands wrote.
+    return code, errors.getvalue() + commands[0]
 
 
 def must_deploy(releases: reh_host.Releases, name: str, action: str = "deploy") -> None:
@@ -513,18 +540,26 @@ def release(releases: reh_host.Releases) -> None:
     reh_flow.check_data(account)
 
     step("a release that opens sign-up goes back by itself")
-    code, errors = deploy(releases, "open_signup")
-    if not code or "The previous app is running again" not in errors:
-        raise RehearsalError("the bad release did not go back")
+    log: list = []
+    code, errors = deploy(releases, "open_signup", log=log)
+    said = ("sign-up is open", "The previous app is running again")
+    if not code or not all(words in errors for words in said):
+        raise RehearsalError("the open release did not go back for the expected reason")
+    script = run_path(str(releases.work / "scripts" / "prod_deploy.py"))
+    reh_checks.check_stopped_at_probe(log, script["SIGNUP_PROBE"])
     if recorded("APP") != releases.commits["upgrade"]:
         raise RehearsalError("release.env left the old app")
     reh_flow.check_data(account)
 
     step("a release whose migration fails changes nothing")
     before = RELEASE_FILE.read_text()
-    code, _ = deploy(releases, "bad_migration")
-    if not code or RELEASE_FILE.read_text() != before:
-        raise RehearsalError("the failing migration was not refused")
+    log = []
+    code, errors = deploy(releases, "bad_migration", log=log)
+    if not code or "division by zero" not in errors or "migrate" not in errors:
+        raise RehearsalError("the failing migration did not fail for the expected reason")
+    if RELEASE_FILE.read_text() != before:
+        raise RehearsalError("the failing migration changed release.env")
+    reh_checks.check_site_untouched(log)
     half = query("SELECT to_regclass('public.rehearsal_half') IS NULL")
     if schema() != upgraded or half != "t":
         raise RehearsalError("the failing migration left something behind")
@@ -566,6 +601,15 @@ def data(releases: reh_host.Releases) -> None:
     must_deploy(releases, "first")
     account = reh_flow.journey(new_invite())
     current = STATE_DIR / "current"
+
+    # Rows the restore must empty have to be in the dumps, or emptying proves nothing.
+    reh_flow.login(account)
+    reh_flow.call("POST", "/api/v1/auth/password/forgot", 202, body={"email": account.email})
+    deadline = time.monotonic() + ROWS_SECONDS
+    while not all(table_rows()[table] for table in EMPTIED):
+        if time.monotonic() > deadline:
+            raise RehearsalError(f"no rows in {', '.join(EMPTIED)} to back up")
+        time.sleep(2)
 
     step("a failed upload keeps the dump; the next run sends it")
     set_up_backups()
@@ -611,7 +655,6 @@ def data(releases: reh_host.Releases) -> None:
 
     step("restore into an empty database, with a newer release")
     token = reh_flow.login(account)
-    before["refresh_tokens"] = table_rows()["refresh_tokens"]
     sh(*compose(), "rm", "--stop", "--force", "db")
     sh("docker", "volume", "rm", f"{PROJECT}_postgres_data")
     must_run(releases.work, "prod_restore.py", commit, "latest")
@@ -622,7 +665,7 @@ def data(releases: reh_host.Releases) -> None:
         for name, rows in before.items()
         if name not in MOVED and after.get(name) != (0 if name in EMPTIED else rows)
     ]
-    if wrong or not before["refresh_tokens"]:
+    if wrong:
         raise RehearsalError(f"restored row counts differ: {', '.join(wrong)}")
     if any(contents(table) != digest for table, digest in kept.items()):
         raise RehearsalError("restored users or items differ")
@@ -722,13 +765,23 @@ def show_logs() -> None:
     print(reh_host.scrub(done.stdout[-60000:]))
 
 
+def out_of_time(number: int, frame: object) -> None:
+    """Before the job's own limit kills the step, and with it the service logs."""
+    raise RehearsalError(f"not done after {DEADLINE_SECONDS // 60} minutes")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1 or argv[0] not in SCENARIOS:
         print(f"usage: rehearse.py {{{','.join(SCENARIOS)}}}", file=sys.stderr)
         return 2
     client = None
+    # Kept out of the environment: only the real signature check gets it.
+    token = os.environ.pop("GH_TOKEN", "")
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.alarm(DEADLINE_SECONDS)
     try:
         reh_host.check_runner(dict(os.environ), os.getuid())
+        reh_host.check_untouched(CONFIG_DIR)
         reh_host.check_python(sys.version_info)
         print(f"Server scripts run as root by {sys.executable} {sys.version.split()[0]}")
         # Decided before the rehearsal starts anything, and the summary's first line.
@@ -740,7 +793,7 @@ def main(argv: list[str]) -> int:
         # Once per run, before ghcr.io is redirected.
         if argv[0] == "release":
             step("a published signature")
-            check_real_signature()
+            check_real_signature(token)
 
         client = reh_checks.make_client()
 
@@ -763,6 +816,8 @@ def main(argv: list[str]) -> int:
 
         SCENARIOS[argv[0]](releases)
     except Exception as error:
+        # The logs must still print.
+        signal.alarm(0)
         print(f"REHEARSAL FAIL: {reh_host.scrub(str(error))}", file=sys.stderr, flush=True)
         show_logs()
         print(f"Ports 80 and 443 now:\n{reh_host.web_sockets()}")
@@ -770,6 +825,7 @@ def main(argv: list[str]) -> int:
             raise
         return 1
     finally:
+        signal.alarm(0)
         if client:
             client.terminate()
         summarize(SUMMARY)

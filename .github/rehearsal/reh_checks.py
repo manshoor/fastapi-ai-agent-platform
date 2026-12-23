@@ -23,6 +23,14 @@ GATEWAY, OUTSIDE, OUTSIDE_PORT = "10.99.0.1", "10.99.0.2", 9999
 SPOOFED = "203.0.113.9"
 REACHES_OUT = ("worker", "mailer")
 STAYS_IN = ("api", "dispatcher", "db", "redis", "kafka")
+# A port each service that stays in can reach: its own, or the database's.
+NEIGHBOURS = {
+    "api": ("db", 5432),
+    "dispatcher": ("db", 5432),
+    "db": ("db", 5432),
+    "redis": ("redis", 6379),
+    "kafka": ("kafka", 9092),
+}
 BLOCKED = ("/api/v1/rag/query", "/api/v1/assistant/messages", "/api/v1/residence/demo")
 SAMPLE_SECONDS = 5
 # Where each store keeps data on disk. Redis keeps none, by design.
@@ -129,11 +137,12 @@ def check_client_address(compose: list[str]) -> None:
         raise RehearsalError("thirty sign-ins from one address were never limited")
 
 
-def _connects(compose: list[str], service: str) -> bool:
+def _connects(compose: list[str], service: str, target: tuple[str, int]) -> bool:
+    host, port = target
     if service in ("db", "redis", "kafka"):
-        probe = ["timeout", "3", "bash", "-c", f"</dev/tcp/{OUTSIDE}/{OUTSIDE_PORT}"]
+        probe = ["timeout", "3", "bash", "-c", f"</dev/tcp/{host}/{port}"]
     else:
-        code = f"import socket; socket.create_connection(('{OUTSIDE}', {OUTSIDE_PORT}), 3)"
+        code = f"import socket; socket.create_connection(('{host}', {port}), 3)"
         probe = ["python", "-c", code]
     command = [*compose, "exec", "-T", service, *probe]
     return subprocess.run(command, capture_output=True).returncode == 0
@@ -144,9 +153,33 @@ def check_outbound(compose: list[str]) -> None:
     for service in (*REACHES_OUT, *STAYS_IN):
         # `exec` must work at all, or "cannot connect" proves nothing.
         sh(*compose, "exec", "-T", service, "true")
-        if _connects(compose, service) != (service in REACHES_OUT):
+        # The same probe to a neighbour must work, or a broken probe passes as blocked.
+        if service in STAYS_IN and not _connects(compose, service, NEIGHBOURS[service]):
+            raise RehearsalError(f"the probe does not work in {service}")
+        if _connects(compose, service, (OUTSIDE, OUTSIDE_PORT)) != (service in REACHES_OUT):
             state = "cannot" if service in REACHES_OUT else "can"
             raise RehearsalError(f"{service} {state} connect to the outside")
+
+
+def check_stopped_at_probe(log: list, probe: str) -> None:
+    """The new release failed the sign-up probe, and only the old one reached the edge.
+
+    `log` holds (command, exit code) of a switch that went back.
+    """
+    probes = [(at, code) for at, (command, code) in enumerate(log) if command[-1] == probe]
+    opened = [
+        at for at, (command, _) in enumerate(log) if "up" in command and command[-1] == "edge"
+    ]
+    failed_then_passed = [bool(code) for _, code in probes] == [True, False]
+    if not failed_then_passed or len(opened) != 1 or opened[0] < probes[1][0]:
+        raise RehearsalError("the probe did not stop the new release before the edge opened")
+
+
+def check_site_untouched(log: list) -> None:
+    """Nothing that serves was stopped or started."""
+    for command, _ in log:
+        if {"stop", "up"} & set(command) and {"edge", "api"} & set(command):
+            raise RehearsalError(f"the site was touched: {' '.join(command[-4:])}")
 
 
 class Peaks(NamedTuple):

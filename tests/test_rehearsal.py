@@ -1,6 +1,7 @@
 """The production rehearsal (.github/rehearsal). Nothing is started and nothing connects."""
 
 import ast
+import os
 import re
 import signal
 import socket
@@ -312,3 +313,53 @@ def test_the_sizing_table_shows_both_periods_and_their_limits():
     assert "| all at once | 941 | 900 |  |" in table
     assert "| sum of the limits |  |  | 768 |" in table
     assert "one-shot" in table and "sample" in table and "941 MiB" in table
+
+
+@pytest.mark.parametrize("current", ["", "a" * 40], ids=["empty", "set"])
+def test_the_first_release_is_replaced_whether_main_has_one_or_not(current):
+    text = f'before = 1\nFIRST_RELEASE = "{current}"\nafter = 2\n'
+    found = reh_host.set_floor(text, "b" * 40)
+    assert found == f'before = 1\nFIRST_RELEASE = "{"b" * 40}"\nafter = 2\n'
+
+
+def test_a_script_without_the_floor_line_is_not_guessed_at():
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.set_floor("FIRST_RELEASE = None\n", "b" * 40)
+
+
+def test_it_refuses_a_machine_that_already_has_a_server_configuration(tmp_path):
+    reh_host.check_untouched(tmp_path / "fastapi")
+    (tmp_path / "fastapi").mkdir()
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.check_untouched(tmp_path / "fastapi")
+
+
+PROBE = "the sign-up probe"
+
+
+def _switch_log(*, opened_early: bool) -> list:
+    up, probe = ["compose", "up", "--no-deps"], ["compose", "exec", "python", "-c", PROBE]
+    back = [(["compose", "stop", "edge"], 0), ([*up, "api"], 0), (probe, 0), ([*up, "edge"], 0)]
+    opened = [([*up, "edge"], 0)] if opened_early else []
+    return [(["compose", "stop", "edge"], 0), ([*up, "api"], 0), (probe, 1), *opened, *back]
+
+
+def test_a_release_stopped_by_the_probe_never_reached_the_edge():
+    reh_checks.check_stopped_at_probe(_switch_log(opened_early=False), PROBE)
+    for log in (_switch_log(opened_early=True), [], _switch_log(opened_early=False)[:3]):
+        with pytest.raises(reh_host.RehearsalError):
+            reh_checks.check_stopped_at_probe(log, PROBE)
+
+
+def test_a_failed_migration_must_not_touch_the_site():
+    migrate = (["compose", "run", "--rm", "--no-deps", "migrate"], 1)
+    reh_checks.check_site_untouched([migrate])
+    for command in (["compose", "stop", "edge"], ["compose", "up", "--no-deps", "api"]):
+        with pytest.raises(reh_host.RehearsalError):
+            reh_checks.check_site_untouched([migrate, (command, 0)])
+
+
+def test_what_commands_write_to_stderr_is_captured():
+    with reh_host.captured_errors() as found:
+        os.system("echo from-a-command 1>&2")
+    assert "from-a-command" in found[0]

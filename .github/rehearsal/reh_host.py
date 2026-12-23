@@ -14,6 +14,8 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -46,7 +48,8 @@ APP = "fastapi-ai-agent-platform:ci"
 POSTGRES = "fastapi-ai-agent-platform-postgres:ci"
 # A published main commit: its signature is checked for real.
 PUBLISHED = "64879841fa62c5938b0936bd0cdffc7d9c337699"
-FLOOR_LINE = 'FIRST_RELEASE = "'
+# As prod_deploy.py itself reads it.
+FLOOR = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
 REPOSITORY_DIR = WORK / "restic-repo"
 OVERLAYS = {
     "compose.prod.yaml": WORK / "compose.rehearsal.yaml",
@@ -77,6 +80,20 @@ def check_runner(environment: dict, uid: int) -> None:
         raise RehearsalError("the rehearsal runs only on a GitHub-hosted runner")
     if uid != 0:
         raise RehearsalError("the rehearsal needs root")
+
+
+def check_untouched(config: Path) -> None:
+    """A machine that already has a server's configuration is never rehearsed on."""
+    if config.exists():
+        raise RehearsalError(f"{config} exists: this is not a fresh machine")
+
+
+def set_floor(text: str, commit: str) -> str:
+    """prod_deploy.py's text with `commit` as FIRST_RELEASE, whatever main has there."""
+    found, count = FLOOR.subn(f'FIRST_RELEASE = "{commit}"', text)
+    if count != 1:
+        raise RehearsalError("scripts/prod_deploy.py has no FIRST_RELEASE line")
+    return found
 
 
 def check_python(version: tuple) -> None:
@@ -131,15 +148,36 @@ def with_overlay(command: list[str]) -> list[str]:
     return [*command[:at], "-f", str(overlay), *command[at:]]
 
 
-def faked_run(real: Callable, signature: Signature) -> Callable:
+def faked_run(real: Callable, signature: Signature, log: list | None = None) -> Callable:
     """The script's own runner, except that `gh attestation verify` is answered here."""
 
     def run(command: list[str], output: Path | None = None, *rest):
         if command[:3] == ["gh", "attestation", "verify"]:
             return signature.value, ""
-        return real(with_overlay(command), output, *rest)
+        code, said = real(with_overlay(command), output, *rest)
+        if log is not None:
+            log.append((command, code))
+        return code, said
 
     return run
+
+
+@contextmanager
+def captured_errors() -> Iterator[list[str]]:
+    """What commands write to stderr meanwhile; shown, scrubbed, afterwards."""
+    found: list[str] = []
+    sys.stderr.flush()
+    saved = os.dup(2)
+    with tempfile.TemporaryFile("w+") as file:
+        os.dup2(file.fileno(), 2)
+        try:
+            yield found
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            file.seek(0)
+            found.append(file.read())
+            print(scrub(found[0]), end="", file=sys.__stderr__, flush=True)
 
 
 @contextmanager
@@ -151,11 +189,14 @@ def with_token(token: str) -> Iterator[None]:
     opener = urllib.request.build_opener()
     opener.addheaders = [("Authorization", f"Bearer {token}")]
     urllib.request.install_opener(opener)
+    # For `gh`, which takes it from the environment.
+    os.environ["GH_TOKEN"] = token
     try:
         yield
     finally:
         # The next request builds the default again, without the token.
         urllib.request.install_opener(None)
+        os.environ.pop("GH_TOKEN", None)
 
 
 # Certificates and names
@@ -299,10 +340,7 @@ class Releases:
 
     def _set_floor(self, commit: str) -> None:
         script = self.work / "scripts" / "prod_deploy.py"
-        text = script.read_text()
-        if f'{FLOOR_LINE}"' not in text:
-            raise RehearsalError("scripts/prod_deploy.py has no empty FIRST_RELEASE line")
-        script.write_text(text.replace(f'{FLOOR_LINE}"', f'{FLOOR_LINE}{commit}"', 1))
+        script.write_text(set_floor(script.read_text(), commit))
         self._commit("set the first release")
 
     def checkout(self, name: str) -> str:
