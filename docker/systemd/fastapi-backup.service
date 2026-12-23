@@ -6,4 +6,5 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_backup.py run
-TimeoutStartSec=2h
+# The script ends itself an hour sooner and then cleans up.
+TimeoutStartSec=13h

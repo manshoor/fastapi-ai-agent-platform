@@ -53,6 +53,7 @@ class Server:
         self.failing = [failing] if isinstance(failing, str) else list(failing or [])
         self.dirty = ""
         self.compose_version = "2.40.0"
+        self.gh_version = "gh version 2.68.0 (2025-03-05)"
         self.issuer = "issuer=C=US, O=Let's Encrypt, CN=E7"
         # A container of this service runs another image than the release names.
         self.wrong_service = ""
@@ -107,6 +108,8 @@ class Server:
         if "imagetools" in command:
             image, commit = command[4].rsplit(":sha-", 1)
             return digest(image, commit) + "\n"
+        if command[:2] == ["gh", "--version"]:
+            return self.gh_version + "\n"
         if line.startswith("docker version"):
             return "29.1.0\n"
         if command[:2] == ["openssl", "x509"]:
@@ -484,6 +487,34 @@ def test_an_old_compose_is_refused(dirs):
     server.compose_version = "2.29.7"
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("imagetools")
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["gh version 2.45.0 (2025-07-18 Ubuntu 2.45.0-1ubuntu0.3)", "gh version 2.67.9 (x)", ""],
+)
+@pytest.mark.parametrize("command", ["deploy", "rollback"])
+def test_a_gh_that_cannot_verify_is_refused_before_anything_changes(dirs, capsys, command, version):
+    """Ubuntu's own gh has no `attestation`; before 2.68 it lacks `--source-digest`."""
+    installed(dirs)
+    server = Server(head=NEW if command == "deploy" else OLD)
+    server.gh_version = version
+    assert act(dirs, server, command, NEW if command == "deploy" else OLD) != 0
+    for changed in ("imagetools", " pull", " stop ", " up ", "pg_dump"):
+        assert not server.ran(changed)
+    errors = capsys.readouterr().err
+    assert "gh 2.68 or newer" in errors and "docs/production.md" in errors
+
+
+def test_a_missing_gh_says_what_to_install(dirs, capsys):
+    class NoGh(Server):
+        def __call__(self, command, output=None):
+            if command[0] == "gh":
+                raise deploy["DeployError"]("cannot run gh: No such file or directory")
+            return super().__call__(command, output)
+
+    assert act(dirs, NoGh(), "deploy", NEW) != 0
+    assert "gh 2.68 or newer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["openai.env", "mail.env"])
@@ -1390,8 +1421,108 @@ def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
     monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 1)
     code, _ = deploy["_run"](["docker", "compose", "run", "--rm", "restic", "snapshots"])
     assert code == 124
-    started, asked, removed = log.read_text().splitlines()
+    started, asked, stopped, removed = log.read_text().splitlines()
     mark = started.split("--label ")[1].split()[0]
     assert started.startswith("compose run --label fastapi.limit=")
     assert asked == f"ps --all --quiet --filter label={mark}"
+    # Stopped first: restic then removes its lock.
+    assert stopped == "stop --time 20 left-over"
     assert removed == "rm --force left-over"
+
+
+def stuck_run(tmp_path, monkeypatch) -> Path:
+    """A docker whose `compose run` never ends. Returns the log of what it was asked."""
+    log = tmp_path / "docker.log"
+    docker_stand_in(
+        tmp_path,
+        monkeypatch,
+        f'echo "$@" >>{log}\ncase "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac',
+    )
+    return log
+
+
+def awaited(log: Path, text: str) -> None:
+    until = time.monotonic() + 10
+    while not (log.exists() and text in log.read_text()):
+        assert time.monotonic() < until, f"no {text!r} in the log"
+        time.sleep(0.05)
+
+
+def test_a_stop_signal_removes_the_run_container(tmp_path, monkeypatch):
+    """A unit's stop signals every process of the unit, this one included."""
+    log = stuck_run(tmp_path, monkeypatch)
+    command = deploy["_limited"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    limiter = subprocess.Popen(command, start_new_session=True)
+    awaited(log, "compose run")
+    # Twice: systemd signals the whole unit, and the script passes its own stop on.
+    limiter.terminate()
+    limiter.terminate()
+    assert limiter.wait(20) == 143
+    assert "stop --time 20 left-over" in log.read_text()
+    assert "rm --force left-over" in log.read_text()
+
+
+def test_a_script_that_is_stopped_takes_its_run_container_along(tmp_path, monkeypatch):
+    """A stop sent to the script alone: the limiter is in a session of its own."""
+    log = stuck_run(tmp_path, monkeypatch)
+
+    def stopped(number, frame):
+        sys.exit("stopped")
+
+    before = signal.signal(signal.SIGALRM, stopped)
+    try:
+        signal.alarm(2)
+        with pytest.raises(SystemExit):
+            deploy["_run"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert "rm --force left-over" in log.read_text()
+
+
+GONE = "Error response from daemon: No such container: 0a1b2c\n"
+
+
+class Listing(Server):
+    """`compose ps --all` itself fails when a one-off goes while it lists."""
+
+    def __init__(self, fails: int, message: str = GONE, **options) -> None:
+        super().__init__(**options)
+        self.fails, self.message, self.failed = fails, message, 0
+
+    def __call__(self, command, output=None):
+        listing = command[:2] == ["docker", "compose"] and "ps" in command and "--all" in command
+        if listing and self.failed < self.fails:
+            self.failed += 1
+            self.commands.append(command)
+            return 1, self.message
+        return super().__call__(command, output)
+
+
+def test_a_listing_that_lost_a_one_off_is_asked_again(dirs):
+    installed(dirs)
+    server = Listing(fails=2, head=NEW)
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert server.failed == 2
+    assert release(dirs[1])["APP_COMMIT"] == NEW
+
+
+def test_a_listing_is_not_asked_for_ever(dirs):
+    installed(dirs)
+    server = Listing(fails=10**6, head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_any_other_listing_error_fails_at_once(dirs):
+    installed(dirs)
+    server = Listing(fails=1, message="Cannot connect to the Docker daemon\n", head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_a_failed_listing_says_why(tmp_path, monkeypatch, capfd):
+    """The reason is on stderr: it decides whether to ask again."""
+    docker_stand_in(tmp_path, monkeypatch, "echo No such container: x >&2; exit 1")
+    command = ["docker", "compose", "ps", "--all", "--format", "{{.ID}}", "api"]
+    code, text = deploy["_run"](command)
+    assert code == 1 and "No such container" in text
+    assert "No such container" in capfd.readouterr().err

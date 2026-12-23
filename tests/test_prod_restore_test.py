@@ -244,3 +244,21 @@ def test_a_second_signal_does_not_cut_the_clean_up(dirs, monkeypatch):  # noqa: 
     finally:
         for number, handler in before.items():
             signal.signal(number, handler)
+
+
+def test_the_restore_test_waits_out_a_long_prune_within_its_unit(dirs, monkeypatch):  # noqa: F811
+    waits = {}
+    script = weekly["main"].__globals__
+    real = script["backup"]["_waiting_lock"]
+
+    def looking(path, seconds=script["backup"]["LOCK_WAIT_SECONDS"]):
+        waits[path.name] = seconds
+        return real(path, seconds)
+
+    monkeypatch.setitem(script["backup"], "_waiting_lock", looking)
+    assert act(dirs, Weekly(dirs[1])) == 0
+    assert waits["restore-test.lock"] == script["backup"]["LONG_WAIT_SECONDS"]
+    unit = (ROOT / "docker" / "systemd" / "fastapi-restore-test.service").read_text()
+    hours = int(unit.split("TimeoutStartSec=")[1].split("h")[0])
+    assert waits["restore-test.lock"] + script["HELD_SECONDS"] <= script["BUDGET_SECONDS"]
+    assert script["BUDGET_SECONDS"] <= (hours - 1) * 3600

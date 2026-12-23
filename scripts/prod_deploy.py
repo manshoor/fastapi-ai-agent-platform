@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -73,6 +74,12 @@ ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
 MIN_ENGINE = (25, 0)
 MIN_COMPOSE = (2, 30)
+# The first `gh attestation verify` with `--source-ref` and `--source-digest`.
+MIN_GH = (2, 68)
+GH_NEEDED = (
+    "gh 2.68 or newer is needed: install it from GitHub's apt repository, not Ubuntu's "
+    "(docs/production.md)"
+)
 MIN_FREE_BYTES = 5 * 1024**3
 KEPT_BACKUPS = 5
 # Ctrl-C, `kill` and a dropped SSH session.
@@ -88,6 +95,9 @@ DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
 # Seconds. A wait left over from a killed run must end, or it holds the lock for ever.
 WAIT_SECONDS = 600
+# `compose ps --all` fails with this when a `compose run` container goes while it lists.
+VANISHED = "No such container"
+LIST_TRIES = 5
 # In the state folder while the edge is stopped on purpose. prod_certs.py reads the name.
 EDGE_STOPPED = "edge.stopped"
 # Between two looks at the containers: long enough for a service that cannot start to show it.
@@ -101,36 +111,68 @@ TIME_LIMITS = {"load": 0, "flock": 0, "restic": 43200}
 TIME_LIMITS |= {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
 TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
 TIME_LIMITS |= {"python": 600, "exec": 600}
-# The client is ended, then killed; a `compose run` container is then removed.
+# A timer's script sets it: no step or lock wait of that run may end later.
+_UNTIL: list[float] = []
+# What a step gets once that moment has passed: enough to fail on its own.
+MIN_STEP_SECONDS = 60
+# At the limit, or at a stop, the client is ended, then killed; a `compose run` container
+# is then stopped and removed. All of it fits in the 90 seconds systemd gives a stop.
 LIMITER = """
-import subprocess, sys, uuid
+import signal, subprocess, sys, uuid
+
+
+class Stopped(BaseException):
+    pass
+
+
+def ignore():
+    for each in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(each, signal.SIG_IGN)
+
+
+def stop(number, frame):
+    # At once: the unit and the script both send one, and the second must not end this.
+    ignore()
+    raise Stopped
+
+
 command = sys.argv[2:]
 mark = ""
 if "run" in command:
     mark = "fastapi.limit=" + uuid.uuid4().hex
     at = command.index("run") + 1
     command[at:at] = ["--label", mark]
+# Only a `run` leaves something behind. An `exec` keeps the default: it just ends.
+if mark:
+    for each in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(each, stop)
 child = subprocess.Popen(command)
 try:
     sys.exit(child.wait(int(sys.argv[1])))
 except subprocess.TimeoutExpired:
     print(f"no end after {sys.argv[1]} seconds: stopping it", file=sys.stderr)
-    child.terminate()
+    code = 124
+except Stopped:
+    code = 143
+ignore()
+child.terminate()
+try:
+    child.wait(10)
+except subprocess.TimeoutExpired:
+    child.kill()
+# The client's end does not end its container.
+if mark:
+    ask = [command[0], "ps", "--all", "--quiet", "--filter", "label=" + mark]
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     try:
-        child.wait(10)
+        found = subprocess.run(ask, capture_output=True, text=True, timeout=15)
+        if left := found.stdout.split():
+            # Stopped first: restic then removes its lock on the repository.
+            subprocess.run([command[0], "stop", "--time", "20", *left], timeout=40, **quiet)
+            subprocess.run([command[0], "rm", "--force", *left], timeout=15, **quiet)
     except subprocess.TimeoutExpired:
-        child.kill()
-    # The client's end does not end its container.
-    if mark:
-        ask = [command[0], "ps", "--all", "--quiet", "--filter", "label=" + mark]
-        try:
-            found = subprocess.run(ask, capture_output=True, text=True, timeout=60)
-            if left := found.stdout.split():
-                remove = [command[0], "rm", "--force", *left]
-                subprocess.run(remove, stdout=subprocess.DEVNULL, timeout=60)
-        except subprocess.TimeoutExpired:
-            print("Docker does not answer: its container may still run", file=sys.stderr)
-    sys.exit(124)
+        print("Docker does not answer: its container may still run", file=sys.stderr)
+sys.exit(code)
 """
 
 # (command, file for its stdout) -> (exit code, stdout)
@@ -179,16 +221,40 @@ def _docker_environment() -> dict[str, str]:
     return {name: os.environ[name] for name in DOCKER_ENVIRONMENT if name in os.environ}
 
 
+def _left(seconds: float) -> float:
+    """The seconds, cut to what the run has left."""
+    return min(seconds, max(_UNTIL[0] - time.monotonic(), 0)) if _UNTIL else seconds
+
+
 def _limited(command: list[str]) -> list[str]:
     """The command under its time limit, if its step has one."""
     if command[:2] != ["docker", "compose"]:
         return command
     for word, seconds in TIME_LIMITS.items():
-        if word in command and not seconds:
+        if word not in command:
+            continue
+        if _UNTIL:
+            seconds = max(int(_left(seconds or float("inf"))), MIN_STEP_SECONDS)
+        if not seconds:
             return command
-        if word in command:
-            return [sys.executable, "-I", "-c", LIMITER, str(seconds), *command]
+        return [sys.executable, "-I", "-c", LIMITER, str(seconds), *command]
     return command
+
+
+def _wait(command: list[str], **options) -> tuple[int, str | bytes | None]:
+    """subprocess.run, except that an exception asks a limiter to end instead of killing
+    it: it then takes its container along."""
+    if command[0] != sys.executable:
+        done = subprocess.run(command, **options)
+        return done.returncode, done.stdout
+    with subprocess.Popen(command, **options) as child:
+        try:
+            out = child.communicate()[0]
+        except BaseException:
+            child.terminate()
+            child.wait()
+            raise
+    return child.returncode, out
 
 
 def _run(
@@ -211,19 +277,22 @@ def _run(
         options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
         command = _limited(command)
     try:
+        if "ps" in command and "--all" in command:
+            # A listing: its caller needs the reason it failed.
+            done = subprocess.run(command, capture_output=True, text=True, **options)
+            with suppress(OSError):
+                sys.stderr.write(done.stderr)
+            return done.returncode, done.stderr if done.returncode else done.stdout
         if stdin is not None:
             with open(stdin, "rb") as source:
-                done = subprocess.run(
-                    command, stdout=subprocess.PIPE, **options | {"stdin": source}
-                )
-            return done.returncode, done.stdout.decode()
+                code, out = _wait(command, stdout=subprocess.PIPE, **options | {"stdin": source})
+            return code, out.decode()
         if output is None:
-            done = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
-            return done.returncode, done.stdout
+            return _wait(command, stdout=subprocess.PIPE, text=True, **options)
         handle = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
         with os.fdopen(handle, "wb") as file:
-            done = subprocess.run(command, stdout=file, **options)
-        return done.returncode, ""
+            code, _ = _wait(command, stdout=file, **options)
+        return code, ""
     except OSError as error:
         raise DeployError(f"cannot run {command[0]}: {error.strerror}") from None
 
@@ -385,15 +454,39 @@ class _Deployer:
         # Told apart by name, as in prod_status.py: a one-off can be gone before a second
         # question about it.
         listed = ["ps", "--all", "--format", "{{.ID}} {{.Name}}", service]
-        found = [line.split() for line in self._compose(release, *listed).splitlines()]
+        found = [line.split() for line in self._listing(release, listed).splitlines()]
         return [ident for ident, name in found if f"-{service}-run-" not in name]
+
+    def _listing(self, release: Path, arguments: list[str]) -> str:
+        """Asked again only for a container that vanished: any other error is a failure."""
+        command = self._command(release, *arguments)
+        for tried in range(1, LIST_TRIES + 1):
+            self.stop.check()
+            code, text = self.run(command, None)
+            if not code:
+                return text
+            if VANISHED not in text or tried == LIST_TRIES:
+                break
+        self.stop.check()
+        raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0
 
     # Checks
 
+    def _check_gh(self) -> None:
+        """Images are verified with it, so an old one must fail before any step."""
+        try:
+            text = self._ok(["gh", "--version"])
+        except DeployError as error:
+            raise DeployError(f"{error}. {GH_NEEDED}") from None
+        found = re.match(r"gh version (\d+)\.(\d+)", text)
+        if not found or (int(found[1]), int(found[2])) < MIN_GH:
+            raise DeployError(GH_NEEDED)
+
     def _check_host(self) -> None:
+        self._check_gh()
         for name, command, minimum in (
             ("Docker Engine", ["docker", "version", "--format", "{{.Server.Version}}"], MIN_ENGINE),
             ("Docker Compose", ["docker", "compose", "version", "--short"], MIN_COMPOSE),
