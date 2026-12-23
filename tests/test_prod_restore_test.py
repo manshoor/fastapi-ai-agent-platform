@@ -232,9 +232,12 @@ def test_a_second_signal_does_not_cut_the_clean_up(dirs, monkeypatch):  # noqa: 
 
     before = {n: signal.signal(n, unhandled) for n in (signal.SIGTERM, signal.SIGHUP)}
     try:
+        server = Twice(dirs[1])
         with pytest.raises(SystemExit):
-            act(dirs, Twice(dirs[1]))
+            act(dirs, server)
         assert sent == [signal.SIGTERM, signal.SIGHUP]
+        # The throwaway database still went.
+        assert "down --volumes" in server.lines()[-1]
         assert not (dirs[1] / "restore-test").exists()
     finally:
         for number, handler in before.items():
