@@ -118,6 +118,9 @@ def _stopped(number: int, frame: object) -> None:
         gone = os.open(os.devnull, os.O_WRONLY)
         os.dup2(gone, 1)
         os.dup2(gone, 2)
+    # An exec step is waited for: silence looks like a hang and invites `kill -9`.
+    with suppress(OSError):
+        os.write(2, b"stopping: finishing the current step first\n")
     sys.exit("stopped")
 
 
