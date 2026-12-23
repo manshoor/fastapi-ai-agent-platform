@@ -222,6 +222,12 @@ Follow [restore.md](restore.md). Two rules:
   `latest` picks the newest backup in it, and the prune treats all of it as one history.
 - A restore needs an empty database: no tables and no views.
 
+`prod_backup.py list` shows only snapshots tagged `complete`, the ones seen to hold the whole
+dump. Use one of those.
+
+A dump that is cut but agrees with its manifest is refused only after `JWT_SECRET` has been
+changed and the database started. No data is written: run again with an older snapshot.
+
 A restore first waits, up to 3 hours, for a running prune or restore test. A load has no
 time limit. If it says the load `may still be running`, wait until
 `dc exec db flock /tmp/load.lock true` returns before you do anything else.
