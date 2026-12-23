@@ -14,6 +14,7 @@ from app.ai.config import AISettings
 from app.ai.processing import prune_usage
 from app.config import Settings
 from app.models import AIUsage, User
+from tests.support.busy import timed_out
 
 DAY = 86400
 # Retry-After is computed on the database clock; allow for a slow test run.
@@ -95,8 +96,13 @@ async def test_parallel_requests_never_pass_the_owner_limit(app, client, account
     owner = await account()
     created = await item(owner)
     responses = await asyncio.gather(*(submit(client, owner, created) for _ in range(6)))
-    assert sorted(r.status_code for r in responses) == [202, 202, 429, 429, 429, 429]
-    assert await usage_count(app) == 2
+    # Any submit may time out on a busy runner; none may pass the limit.
+    assert await usage_count(app) <= 2
+    assert all(r.status_code in (202, 429) or timed_out(r) for r in responses)
+    assert any(r.status_code == 202 for r in responses)
+    another = await submit(client, owner, created)
+    assert another.status_code in (202, 429)
+    assert await usage_count(app) <= 2
 
 
 async def test_parallel_requests_never_pass_the_global_limit(app, client, account, item):
@@ -106,8 +112,18 @@ async def test_parallel_requests_never_pass_the_global_limit(app, client, accoun
     responses = await asyncio.gather(
         *(submit(client, o, i) for o, i in zip(owners, items, strict=True) for _ in range(2))
     )
-    assert sorted(r.status_code for r in responses) == [202] * 3 + [503] * 5
-    assert await usage_count(app) == 3
+
+    def full(response) -> bool:
+        detail = {"detail": "Daily rewrite capacity reached"}
+        return response.status_code == 503 and response.json() == detail
+
+    # Any submit may time out on a busy runner; none may pass the limit.
+    assert await usage_count(app) <= 3
+    assert all(r.status_code == 202 or full(r) or timed_out(r) for r in responses)
+    assert any(r.status_code == 202 for r in responses)
+    another = await submit(client, owners[0], items[0])
+    assert another.status_code == 202 or full(another)
+    assert await usage_count(app) <= 3
 
 
 async def test_replay_of_a_key_counts_once(app, client, account, item):

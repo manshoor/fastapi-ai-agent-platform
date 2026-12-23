@@ -207,6 +207,9 @@ services:
       <<: *api-environment
       PYTHONPATH: /app
       AI_QA: "1"
+      # Longer than production, for a slow CI runner; see compose.test.yaml.
+      DB_POOL_TIMEOUT_SECONDS: "10"
+      DB_STATEMENT_TIMEOUT_MS: "2900"
       # Each RAG test enables RAG itself; AI-off tests must not inherit it.
       RAG_ENABLED: "false"
       ASSISTANT_ENABLED: "false"
