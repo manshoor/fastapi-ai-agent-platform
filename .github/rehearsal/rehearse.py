@@ -482,6 +482,17 @@ def all_snapshots(current: Path) -> list[dict]:
     return json.loads(listed.strip().splitlines()[-1])
 
 
+def drop_the_tag(current: Path) -> str:
+    """A snapshot with every file and no `complete` tag; returns its id."""
+    newest = max(all_snapshots(current), key=lambda found: found["time"])
+    command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic"]
+    sh(*compose(), *command, "tag", "--remove", "complete", newest["id"])
+    untagged = max(all_snapshots(current), key=lambda found: found["time"])
+    if "complete" in untagged.get("tags", []) or untagged["paths"] != newest["paths"]:
+        raise RehearsalError("the tag was not removed")
+    return untagged["id"]
+
+
 def check_units(releases: reh_host.Releases) -> None:
     """systemd accepts the units, and what they start is where they say."""
     units = sorted((releases.work / "docker" / "systemd").glob("fastapi-*"))
@@ -730,10 +741,16 @@ def data(releases: reh_host.Releases) -> None:
         raise RehearsalError("a restore over live data was not refused")
     reh_flow.check_data(account)
 
+    untagged = drop_the_tag(current)
+
     step("restore into an empty database, with a newer release")
     token = reh_flow.login(account)
     sh(*compose(), "rm", "--stop", "--force", "db")
     sh("docker", "volume", "rm", f"{PROJECT}_postgres_data")
+    # Named by id, a snapshot without the tag is refused, though it holds every file.
+    code, _ = server_script(releases.work, "prod_restore.py", commit, untagged)
+    if not code or (RELEASE_FILE.exists() and recorded("APP") == commit):
+        raise RehearsalError("a snapshot without the `complete` tag was restored by id")
     must_run(releases.work, "prod_restore.py", commit, "latest")
 
     after = table_rows()
