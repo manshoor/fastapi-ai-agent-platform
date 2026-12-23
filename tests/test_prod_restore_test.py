@@ -176,3 +176,28 @@ def test_the_restore_test_and_the_prune_share_a_lock(dirs, monkeypatch):  # noqa
     monkeypatch.setitem(weekly["backup"], "_waiting_lock", looking)
     assert act(dirs, Weekly(dirs[1])) == 0
     assert taken == ["backup.lock"]
+
+
+def test_a_hang_up_still_cleans_up(dirs, monkeypatch):  # noqa: F811
+    """A dropped SSH session."""
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+
+    class Hung(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "up" in command:
+                os.kill(os.getpid(), signal.SIGHUP)
+            return super().__call__(command, output, stdin)
+
+    def unhandled(number, frame):
+        raise AssertionError("SIGHUP was not handled")
+
+    before = signal.signal(signal.SIGHUP, unhandled)
+    try:
+        server = Hung(dirs[1])
+        with pytest.raises(SystemExit):
+            act(dirs, server)
+        assert "down --volumes" in server.lines()[-1]
+        assert not (dirs[1] / "restore-test").exists()
+        assert signal.getsignal(signal.SIGHUP) == unhandled
+    finally:
+        signal.signal(signal.SIGHUP, before)

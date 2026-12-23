@@ -94,8 +94,20 @@ class _Restorer(deploy["_Deployer"]):
         database = self._verified(deploy["POSTGRES_IMAGE"], commit)
         self._prepare(deploy["_Release"](app=app, migrate=app, postgres=database))
 
+        fetched = folder is None
+        restored = False
+        try:
+            folder = folder or backup["fetch_snapshot"](self, self.candidate, snapshot)
+            self._load(folder, app, database)
+            restored = True
+        finally:
+            # A fetched dump holds every account in the clear: it goes however this ends.
+            # A folder the operator gave stays until it has been restored.
+            if (fetched or restored) and (self.state / "restore").is_dir():
+                backup["empty_folder"](self.state / "restore")
+
+    def _load(self, folder: Path, app, database) -> None:
         # Everything that can be refused without a database, before the site is touched.
-        folder = folder or backup["fetch_snapshot"](self, self.candidate, snapshot)
         manifest = backup["read_manifest"](folder)
         command = ["run", "--rm", "--no-deps", "migrate", "python", "-c", REVISIONS]
         if manifest["head"] not in self._compose(self.candidate, *command).split():
@@ -133,8 +145,6 @@ class _Restorer(deploy["_Deployer"]):
         self._compose(self.candidate, "run", "--rm", "--no-deps", "topic-init")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "migrate")
         self._switch()
-        if (self.state / "restore").is_dir():
-            backup["empty_folder"](self.state / "restore")
 
 
 def main(argv: list[str], run=backup["_run"], fetch=deploy["_fetch"], project: str = "") -> int:

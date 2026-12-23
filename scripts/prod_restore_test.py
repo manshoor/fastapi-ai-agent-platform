@@ -12,6 +12,7 @@ Standard library only: it runs on the server's own Python.
 """
 
 import argparse
+import os
 import shutil
 import signal
 import sys
@@ -83,8 +84,14 @@ def _test(stack) -> None:
 
 
 def _stopped(number: int, frame: object) -> None:
-    # systemd's stop. An exception, so that the project and the accounts are still removed.
+    # systemd's stop or a dropped session. An exception, so that the project and the
+    # accounts are still removed.
     signal.signal(number, signal.SIG_IGN)
+    if number == signal.SIGHUP:
+        # The terminal is gone: writing to it would fail the commands still to run.
+        gone = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(gone, 1)
+        os.dup2(gone, 2)
     sys.exit("stopped")
 
 
@@ -92,7 +99,11 @@ def main(argv: list[str], run=backup["_run"]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--config-dir", type=Path, default=deploy["CONFIG_DIR"])
     args = parser.parse_args(argv)
-    before = signal.signal(signal.SIGTERM, _stopped)
+    before = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+    for number, handler in before.items():
+        # `nohup` asks for a hang-up to be ignored.
+        if number != signal.SIGHUP or handler != signal.SIG_IGN:
+            signal.signal(number, _stopped)
     try:
         stack = backup["open_stack"](args.config_dir, run, PROJECT)
         stack.stack = STACK
@@ -103,7 +114,8 @@ def main(argv: list[str], run=backup["_run"]) -> int:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     finally:
-        signal.signal(signal.SIGTERM, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
     print("DONE: restore test")
     return 0
 
