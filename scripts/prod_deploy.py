@@ -94,7 +94,10 @@ EDGE_STOPPED = "edge.stopped"
 SETTLE_SECONDS = 30
 # Seconds, by the word that names the step. Kept by a process of its own, so that a
 # command left over from a killed run still ends and frees the lock.
-TIME_LIMITS = {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "stop": 600}
+# The first word found wins: a dump and a restore's load are `exec` too.
+TIME_LIMITS = {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
+TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
+TIME_LIMITS |= {"python": 600, "exec": 600}
 # Ended first, so that `compose run` passes it on to its container; then killed.
 LIMITER = """
 import subprocess, sys
@@ -357,7 +360,13 @@ class _Deployer:
         return self._ok(self._command(release, *arguments))
 
     def _containers(self, release: Path, service: str) -> list[str]:
-        return self._compose(release, "ps", "--all", "--quiet", service).split()
+        """The service's own containers: not those of `compose run`."""
+        found = self._compose(release, "ps", "--all", "--quiet", service).split()
+        if not found:
+            return []
+        label = '{{index .Config.Labels "com.docker.compose.oneoff"}}'
+        oneoff = self._ok(["docker", "inspect", "--format", label, *found]).split()
+        return [name for name, flag in zip(found, oneoff, strict=False) if flag != "True"]
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0

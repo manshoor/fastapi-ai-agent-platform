@@ -4,6 +4,7 @@ Messages and tracebacks can hold SQL, URLs or payloads, so only the class name i
 """
 
 import logging
+from collections.abc import Awaitable
 from enum import StrEnum
 
 # The entry points keep the root logger at CRITICAL to silence dependencies.
@@ -24,8 +25,19 @@ class Stage(StrEnum):
     RECORD = "record"
     COMMIT_OFFSET = "commit_offset"
     PROVIDER = "provider"
+    CLOSE = "close"
     PROCESS = "process"
 
 
 def log_failure(stage: Stage, error: Exception) -> None:
     _LOGGER.error("AI failure: stage=%s error=%s", stage, type(error).__name__)
+
+
+async def close_after(failure: Exception | None, closing: Awaitable[None]) -> None:
+    """Await a close. Its error is logged, and raised only if nothing failed before it."""
+    try:
+        await closing
+    except Exception as error:
+        log_failure(Stage.CLOSE, error)
+        if failure is None:
+            raise

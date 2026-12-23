@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import signal
 from pathlib import Path
 from runpy import run_path
@@ -204,3 +205,27 @@ def test_the_recorded_release_is_kept_aside(dirs):  # noqa: F811
     server = Restoring(dirs[1])
     assert act(dirs, server, "latest") == 0
     assert (dirs[1] / "release.before-restore.env").exists()
+
+
+@pytest.mark.parametrize("failing", ["restic restore", "pg_restore", "--no-deps topic-init"])
+def test_a_failed_restore_leaves_no_fetched_accounts(dirs, failing):  # noqa: F811
+    assert act(dirs, Restoring(dirs[1], failing=failing), "latest") != 0
+    assert list((dirs[1] / "restore").iterdir()) == []
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGHUP], ids=lambda s: s.name)
+@pytest.mark.parametrize("step", ["restic restore", "--no-deps redis kafka"])
+def test_a_stopped_restore_leaves_no_fetched_accounts(dirs, monkeypatch, step, stop):  # noqa: F811
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+    server = Restoring(dirs[1])
+    server.signals = [(step, stop)]
+    assert act(dirs, server, "latest") != 0
+    assert list((dirs[1] / "restore").iterdir()) == []
+
+
+def test_a_folder_the_operator_gave_is_kept_when_the_restore_fails(dirs):  # noqa: F811
+    folder = dirs[1] / "restore" / "mine"
+    make_backup(folder)
+    server = Restoring(dirs[1], failing="pg_restore")
+    assert act(dirs, server, "--folder", str(folder)) != 0
+    assert folder.exists()

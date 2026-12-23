@@ -331,6 +331,8 @@ def _prune(stack) -> None:
     # Grouped by host only: every night has its own path, so grouping by path keeps all.
     restic(stack, "forget", "--tag", TAG, "--host", HOST, "--group-by", "host", *keep, "--prune")
     restic(stack, "check")
+    # Read by prod_status.py: a prune that fails is noticed by the stamp's age.
+    (stack.state / "prune.ok").write_text(datetime.now(UTC).isoformat() + "\n")
 
 
 def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
@@ -348,10 +350,16 @@ def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
         elif args.action == "init":
             check_restic_env(stack.config)
             restic(stack, "init")
-        else:
+        elif args.action == "run":
             # One run at a time: they share the pending folders and the repository.
             with _waiting_lock(stack.state / "backup.lock"):
-                _backup(stack) if args.action == "run" else _prune(stack)
+                _backup(stack)
+        else:
+            # Never during a restore test, which reads the repository. A long test makes
+            # the prune wait, not the nightly backup.
+            with _waiting_lock(stack.state / "restore-test.lock"):
+                with _waiting_lock(stack.state / "backup.lock"):
+                    _prune(stack)
     except (DeployError, OSError, ValueError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

@@ -62,6 +62,7 @@ class Server:
         self.restarting: set[str] = set()
         self.crashing: set[str] = set()
         self.restarts = 0
+        self.oneoffs: set[str] = set()
         # (a part of a command, the signal that arrives while it runs)
         self.signals: list[tuple[str, signal.Signals]] = []
         # Services that are not running, and those the new file would recreate.
@@ -113,14 +114,20 @@ class Server:
         if line.startswith("docker compose version"):
             return self.compose_version + "\n"
         if command[:2] == ["docker", "compose"] and "ps" in command:
-            return (
-                "" if "running" in command and command[-1] in self.down else f"id-{command[-1]}\n"
-            )
+            if "running" in command:
+                return "" if command[-1] in self.down else f"id-{command[-1]}\n"
+            # `ps --all` lists the containers of `compose run` too.
+            extra = f"run-{command[-1]}\n" if command[-1] in self.oneoffs else ""
+            return f"id-{command[-1]}\n{extra}"
+        if "compose.oneoff" in line:
+            return "".join(f"{'True' if c.startswith('run-') else 'False'}\n" for c in command[4:])
         if "config" in command and "--hash" in command:
             return f"{command[-1]} hash-{command[-1]}\n"
         if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
             return (self.database_image or self._pin("POSTGRES_IMAGE")) + "\n"
         if ".State.Status" in line:
+            if command[-1].startswith("run-"):
+                return "exited 0\n"
             service = command[-1].removeprefix("id-")
             if service in self.restarting:
                 return "restarting 3\n"
@@ -1029,6 +1036,12 @@ def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
         ["compose", "run", "--rm", "--no-deps", "migrate"],
         ["compose", "exec", "-T", "db", "pg_dump", "-U", "app"],
         ["compose", "stop", "edge"],
+        ["compose", "run", "--rm", "--no-deps", "release-check"],
+        ["compose", "run", "--rm", "--no-deps", "topic-init"],
+        ["compose", "run", "--rm", "--no-deps", "mailer", "python", "-c", "x"],
+        ["compose", "exec", "-T", "api", "python", "-c", "x"],
+        ["compose", "exec", "-T", "db", "psql", "-c", "x"],
+        ["compose", "--profile", "ops", "run", "--rm", "--no-deps", "certbot", "renew"],
     ],
 )
 def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
@@ -1315,3 +1328,23 @@ def test_an_empty_dump_is_refused(dirs, capsys):
     assert "the backup is empty" in capsys.readouterr().err
     assert not server.ran("stop edge") and not server.ran("no-deps migrate")
     assert backups(dirs[1]) == before
+
+
+@pytest.mark.parametrize("command", [("deploy", NEW), ("rollback", FLOOR)])
+def test_a_one_off_container_is_not_the_service(dirs, command):
+    """A `compose run` left by an operator must not undo a good release."""
+    installed(dirs)
+    server = Server(head=command[1])
+    server.oneoffs = {"api", "mailer", "db"}
+    assert act(dirs, server, *command) == 0
+    assert not server.ran("run-api sha256") and release(dirs[1])["APP_COMMIT"] == command[1]
+
+
+def test_a_dump_and_a_load_get_more_time_than_other_commands_in_a_container():
+
+    def limit(*words):
+        return int(deploy["_limited"](["docker", "compose", *words])[4])
+
+    assert limit("exec", "-T", "db", "pg_dump") >= 3600
+    assert limit("exec", "-T", "db", "bash", "-c", "load", "bash") >= 7200
+    assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900
