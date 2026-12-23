@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
@@ -50,6 +51,8 @@ OVERLAYS = {
     "compose.restore-test.yaml": WORK / "compose.restore-test.rehearsal.yaml",
 }
 DAYS = "2"
+# Go programs, the Docker daemon among them, keep /etc/hosts for 5 seconds.
+HOSTS_CACHE_SECONDS = 6
 
 # Every generated secret, so that nothing printed can hold one.
 SECRETS: set[str] = set()
@@ -227,6 +230,8 @@ def start_registry() -> None:
     add_host(REGISTRY_IP, REGISTRY_NAME)
     retry = ["--retry", "20", "--retry-delay", "1", "--retry-all-errors"]
     sh("curl", "--fail", "--silent", "--show-error", *retry, f"https://{REGISTRY_NAME}/v2/")
+    # curl reads the file anew. A push right away could still go to the real ghcr.io.
+    time.sleep(HOSTS_CACHE_SECONDS)
 
 
 # Releases: commits in a throwaway repository, and their images
