@@ -391,7 +391,8 @@ lines: `sudo journalctl -u fastapi-status` [not run].
 | `check-<name>` | that check itself broke | run `prod_status.py --print` and read the journal |
 
 **A locked repository.** A killed backup or prune leaves a lock. The next backup or prune
-removes it once it is 30 minutes old; a rerun before that can fail and keeps its dump. To
+removes it once it is 30 minutes old. A rerun before that waits up to 30 minutes for the
+lock, can then fail and keeps its dump. To
 remove it by hand, run the same plain `unlock`, which leaves a live lock alone. Never add
 `--remove-all`. [not run]
 
