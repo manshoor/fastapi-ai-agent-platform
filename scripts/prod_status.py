@@ -56,19 +56,21 @@ DOCKER_KEYS = ("app", "container-", "mail-", "rewrite", "events-")
 
 def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
     """A command that hangs is a failed check, not a stuck timer."""
+    # A failed listing returns why: only one reason is worth asking again.
+    listing = "ps" in command and "--all" in command
     try:
         done = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if listing else subprocess.DEVNULL,
             text=True,
             timeout=COMMAND_SECONDS,
             env=deploy["_docker_environment"]() if command[0] == "docker" else None,
         )
     except (OSError, subprocess.TimeoutExpired):
         return 124, ""
-    return done.returncode, done.stdout
+    return done.returncode, done.stderr if listing and done.returncode else done.stdout
 
 
 def _lock_held(state: Path) -> bool:
@@ -97,10 +99,11 @@ def _application(stack) -> dict[str, str]:
 
 
 def _containers(stack) -> dict[str, str]:
-    code, text = _compose(
-        stack, "ps", "--all", "--format", "{{.Name}} {{.Service}} {{.State}} {{.Health}}"
-    )
-    if code:
+    listed = ["ps", "--all", "--format", "{{.Name}} {{.Service}} {{.State}} {{.Health}}"]
+    try:
+        # A one-off that goes during the listing fails it: asked again, as in a deploy.
+        text = stack._listing(stack.current, listed)
+    except DeployError:
         return {"container-list": "cannot list the containers: is Docker running?"}
     found = {}
     for line in text.splitlines():

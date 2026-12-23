@@ -254,3 +254,48 @@ def test_nothing_deployed_is_a_problem_not_a_crash(host, capsys):
     assert act(host, Server(), Sent(), "--print") == 1
     assert "nothing is deployed" in capsys.readouterr().out
     assert COMMIT
+
+
+class Listing(Server):
+    """`compose ps --all` itself fails when a one-off goes while it lists."""
+
+    def __init__(self, fails: int, message: str) -> None:
+        super().__init__()
+        self.fails, self.message, self.asked = fails, message, 0
+
+    def __call__(self, command, output=None):
+        if "ps" in command and "--all" in command:
+            self.asked += 1
+            if self.asked <= self.fails:
+                return 1, self.message
+        return super().__call__(command, output)
+
+
+GONE = "Error response from daemon: No such container: 0a1b2c\n"
+
+
+def test_a_one_off_that_vanishes_is_no_alert(host):
+    server, sent = Listing(2, GONE), Sent()
+    assert act(host, server, sent) == 0
+    assert server.asked == 3 and sent == []
+
+
+@pytest.mark.parametrize(
+    "fails, message, asked",
+    [(1, "Cannot connect to the Docker daemon\n", 1), (10**6, GONE, 5)],
+    ids=["another error", "for ever"],
+)
+def test_a_listing_that_keeps_failing_is_an_alert(host, fails, message, asked):
+    server, sent = Listing(fails, message), Sent()
+    assert act(host, server, sent) == 1
+    assert server.asked == asked and "container-list" in sent[0][2]
+
+
+def test_only_a_failed_listing_gives_its_error_text(tmp_path, monkeypatch):
+    program = tmp_path / "docker"
+    program.write_text("#!/bin/sh\necho No such container: x >&2; exit 1\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    listing = status["_run"](["docker", "compose", "ps", "--all"])
+    assert listing == (1, "No such container: x\n")
+    assert status["_run"](["docker", "compose", "logs", "mailer"]) == (1, "")
