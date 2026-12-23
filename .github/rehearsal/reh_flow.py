@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -75,10 +76,12 @@ def wait_for_mail(address: str, phrase: str) -> str:
     query = urllib.parse.urlencode({"query": f"to:{address}"})
     deadline = time.monotonic() + DEADLINE_SECONDS
     while time.monotonic() < deadline:
-        for message in _mailpit(f"/search?{query}")["messages"]:
-            text = _mailpit(f"/message/{message['ID']}")["Text"]
-            if phrase in text:
-                return text
+        # A server that was just started again may still drop the connection.
+        with suppress(OSError):
+            for message in _mailpit(f"/search?{query}")["messages"]:
+                text = _mailpit(f"/message/{message['ID']}")["Text"]
+                if phrase in text:
+                    return text
         time.sleep(1)
     raise RehearsalError(f"no mail arrived that says: {phrase}")
 
@@ -95,9 +98,10 @@ def wait_until_ready() -> None:
     deadline = time.monotonic() + DEADLINE_SECONDS
     status, content = 0, b""
     while time.monotonic() < deadline:
-        status, content = _send(urllib.request.Request(f"https://{DOMAIN}/health/ready"))
-        if status == OK and json.loads(content)["status"] == "ok":
-            return
+        with suppress(OSError):
+            status, content = _send(urllib.request.Request(f"https://{DOMAIN}/health/ready"))
+            if status == OK and json.loads(content)["status"] == "ok":
+                return
         time.sleep(1)
     raise RehearsalError(f"the site did not recover: {status}")
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(FOLDER))
 
 import reh_checks  # noqa: E402
 import reh_config  # noqa: E402
+import reh_flow  # noqa: E402
 import reh_host  # noqa: E402
 
 PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
@@ -201,3 +202,17 @@ def test_published_ports_are_read_per_service():
 )
 def test_memory_use_is_read_in_bytes(text, size):
     assert reh_checks.used_bytes(text) == size
+
+
+def test_a_mail_server_that_is_still_starting_is_asked_again(monkeypatch):
+    answers = [ConnectionResetError(), {"messages": [{"ID": "1"}]}, {"Text": "Code: abc"}]
+
+    def mailpit(path):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(reh_flow, "_mailpit", mailpit)
+    monkeypatch.setattr(reh_flow.time, "sleep", lambda seconds: None)
+    assert reh_flow.wait_for_mail("a@example.com", "Code") == "Code: abc"
