@@ -1390,8 +1390,58 @@ def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
     monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 1)
     code, _ = deploy["_run"](["docker", "compose", "run", "--rm", "restic", "snapshots"])
     assert code == 124
-    started, asked, removed = log.read_text().splitlines()
+    started, asked, stopped, removed = log.read_text().splitlines()
     mark = started.split("--label ")[1].split()[0]
     assert started.startswith("compose run --label fastapi.limit=")
     assert asked == f"ps --all --quiet --filter label={mark}"
+    # Stopped first: restic then removes its lock.
+    assert stopped == "stop --time 20 left-over"
     assert removed == "rm --force left-over"
+
+
+def stuck_run(tmp_path, monkeypatch) -> Path:
+    """A docker whose `compose run` never ends. Returns the log of what it was asked."""
+    log = tmp_path / "docker.log"
+    docker_stand_in(
+        tmp_path,
+        monkeypatch,
+        f'echo "$@" >>{log}\ncase "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac',
+    )
+    return log
+
+
+def awaited(log: Path, text: str) -> None:
+    until = time.monotonic() + 10
+    while not (log.exists() and text in log.read_text()):
+        assert time.monotonic() < until, f"no {text!r} in the log"
+        time.sleep(0.05)
+
+
+def test_a_stop_signal_removes_the_run_container(tmp_path, monkeypatch):
+    """A unit's stop signals every process of the unit, this one included."""
+    log = stuck_run(tmp_path, monkeypatch)
+    command = deploy["_limited"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    limiter = subprocess.Popen(command, start_new_session=True)
+    awaited(log, "compose run")
+    limiter.terminate()
+    assert limiter.wait(20) == 143
+    assert "stop --time 20 left-over" in log.read_text()
+    assert "rm --force left-over" in log.read_text()
+
+
+def test_a_script_that_is_stopped_takes_its_run_container_along(tmp_path, monkeypatch):
+    """A stop sent to the script alone: the limiter is in a session of its own."""
+    log = stuck_run(tmp_path, monkeypatch)
+
+    def stopped(number, frame):
+        sys.exit("stopped")
+
+    before = signal.signal(signal.SIGALRM, stopped)
+    try:
+        signal.alarm(2)
+        with pytest.raises(SystemExit):
+            deploy["_run"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert "rm --force left-over" in log.read_text()

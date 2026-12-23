@@ -6,5 +6,5 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_backup.py prune
-# Up to 3h of it waiting for a restore test.
-TimeoutStartSec=6h
+# The script ends itself an hour sooner and then cleans up.
+TimeoutStartSec=11h

@@ -8,6 +8,8 @@
 run      db --pg_dump--> <state>/backups/nightly/<time>/{app.dump, manifest.json}
              --restic--> repository --listed there?--> local copy removed, backup.ok stamped
 
+         A lock left by a killed restic is removed once it is 30 minutes old.
+
          An upload that fails keeps the folder; the next run sends it too.
 prune    keeps 14 daily and 8 weekly snapshots, then checks the repository.
 
@@ -22,10 +24,11 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from runpy import run_path
@@ -53,6 +56,10 @@ LOCK_WAIT_SECONDS = 1800
 # For restore-test.lock: a restore test or a restore may hold it for hours.
 LONG_WAIT_SECONDS = 3 * 3600
 LOCK_POLL_SECONDS = 5
+# For a live lock on the repository: a restore, a restore test or a `list` by hand.
+RETRY_LOCK_SECONDS = 1800
+# Seconds a whole run may take, lock waits included: an hour less than its unit.
+BUDGET_SECONDS = {"run": 12 * 3600, "prune": 10 * 3600}
 
 # Rows per table and the schema revision, read from the dump itself: they cannot differ
 # from what it holds. One line per row in COPY's text format.
@@ -73,7 +80,7 @@ def _run(command: list[str], output: Path | None = None, stdin: Path | None = No
 @contextmanager
 def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[int]:
     with open(path, "w") as lock:
-        deadline, told = time.monotonic() + seconds, False
+        deadline, told = time.monotonic() + deploy["_left"](seconds), False
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -86,6 +93,46 @@ def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[in
                     told = True
                 time.sleep(LOCK_POLL_SECONDS)
         yield lock.fileno()
+
+
+@contextmanager
+def within(seconds: float) -> Iterator[None]:
+    """Nothing started here ends later than this, nor later than an outer `within`."""
+    until = deploy["_UNTIL"]
+    before = list(until)
+    until[:] = [min([time.monotonic() + seconds, *before])]
+    try:
+        yield
+    finally:
+        until[:] = before
+
+
+def _stopped(number: int, frame: object) -> None:
+    # systemd's stop, Ctrl-C or a dropped session. An exception, so that containers,
+    # a half-made dump and fetched accounts are still removed.
+    # All: a second one must not cut the clean-up.
+    for stop in deploy["STOP_SIGNALS"]:
+        signal.signal(stop, signal.SIG_IGN)
+    if number == signal.SIGHUP:
+        # The terminal is gone: writing to it would fail the commands still to run.
+        gone = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(gone, 1)
+        os.dup2(gone, 2)
+    sys.exit("stopped")
+
+
+@contextmanager
+def stop_signals() -> Iterator[None]:
+    before = {number: signal.getsignal(number) for number in deploy["STOP_SIGNALS"]}
+    for number, handler in before.items():
+        # `nohup` asks for a hang-up to be ignored.
+        if number != signal.SIGHUP or handler != signal.SIG_IGN:
+            signal.signal(number, _stopped)
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 @contextmanager
@@ -121,7 +168,11 @@ def restic(stack, *arguments: str, release: Path | None = None) -> str:
     # The container's mounts must exist: Compose never creates them.
     for name in ("backups", "restore"):
         (stack.state / name).mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
-    command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic", *arguments]
+    # Every step: `tag`, `forget` and `check` need the repository to themselves, and the
+    # others must not run into one of those.
+    retry = ["--retry-lock", f"{int(deploy['_left'](RETRY_LOCK_SECONDS))}s"]
+    command = ["--profile", "ops", "run", "--rm", "--no-deps", "-T", "restic"]
+    command += [arguments[0], *retry, *arguments[1:]]
     return stack._ok(stack._command(release or stack.current, *command))
 
 
@@ -220,12 +271,27 @@ def fetch_snapshot(stack, release: Path, snapshot: str, folder: str = "restore")
     target.mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
     empty_folder(target)
     check_restic_env(stack.config)
+    if snapshot != "latest":
+        snapshot = _complete_id(stack, release, snapshot)
     select = ["--tag", COMPLETE, "--host", HOST, "--target", "/restore"]
     restic(stack, "restore", snapshot, *select, release=release)
     found = list(target.rglob(MANIFEST))
     if len(found) != 1:
         raise DeployError("the snapshot does not hold exactly one manifest")
     return found[0].parent
+
+
+def _complete_id(stack, release: Path, snapshot: str) -> str:
+    """The full id of a named snapshot, if it may be restored: restic ignores `--tag` and
+    `--host` when it is given an id."""
+    listed = restic(stack, "snapshots", "--json", snapshot, release=release)
+    found = json.loads(listed.strip().splitlines()[-1]) or []
+    if len(found) == 1 and found[0].get("hostname") == HOST:
+        if {TAG, COMPLETE_TAG} <= set(found[0].get("tags") or []):
+            return found[0]["id"]
+    raise DeployError(
+        f"{snapshot} is not a complete backup of this server: choose one from `prod_backup.py list`"
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -318,9 +384,40 @@ def _check_snapshot(stack, snapshot: str, folder: Path) -> None:
             raise DeployError(f"the snapshot does not hold {file.name}: the dump is kept")
 
 
+def _unlock(stack) -> None:
+    """Drop what a killed restic left. Without `--remove-all` a live lock stays.
+
+    From another container a lock is left over once it is 30 minutes old.
+    """
+    # The step that needs the lock says what is wrong.
+    with suppress(DeployError):
+        restic(stack, "unlock")
+
+
+def _listed(stack, inside: str) -> bool:
+    """A complete snapshot of this folder is in the repository."""
+    listed = restic(stack, "snapshots", "--json", "--tag", COMPLETE, "--path", inside)
+    return bool(json.loads(listed.strip().splitlines()[-1]))
+
+
+def _drop_folder(stack, folder: Path, created: str) -> None:
+    # The manifest first: a folder without one is cleared by the next run.
+    (folder / MANIFEST).unlink()
+    shutil.rmtree(folder)
+    _stamp(stack.state, created)
+
+
 def _upload_one(stack, folder: Path) -> None:
     inside = f"/backups/nightly/{folder.name}"
     created = json.loads((folder / MANIFEST).read_text())["created"]
+    if not (folder / DUMP).exists():
+        # A removal that was cut short. Only the repository can say the dump is safe.
+        if not _listed(stack, inside):
+            raise DeployError(
+                "it holds no dump, and no complete snapshot of it exists: move the folder away"
+            )
+        _drop_folder(stack, folder, created)
+        return
     # The dump's own time (restic runs in UTC): kept dumps can go out in any order, and
     # `latest` still means the newest data.
     moment = datetime.fromisoformat(created).strftime("%Y-%m-%d %H:%M:%S")
@@ -329,11 +426,9 @@ def _upload_one(stack, folder: Path) -> None:
     _check_snapshot(stack, snapshot, folder)
     restic(stack, "tag", "--add", COMPLETE_TAG, snapshot)
     # Removed only once the repository itself lists it.
-    listed = restic(stack, "snapshots", "--json", "--tag", COMPLETE, "--path", inside)
-    if not json.loads(listed.strip().splitlines()[-1]):
+    if not _listed(stack, inside):
         raise DeployError("the repository does not list the upload: the dump is kept")
-    shutil.rmtree(folder)
-    _stamp(stack.state, created)
+    _drop_folder(stack, folder, created)
 
 
 def _upload(stack) -> None:
@@ -341,7 +436,10 @@ def _upload(stack) -> None:
     check_restic_env(stack.config)
     failed = []
     nightly = stack.state / "backups" / "nightly"
-    for folder in sorted(nightly.glob("*"), reverse=True):
+    folders = sorted(nightly.glob("*"), reverse=True)
+    if folders:
+        _unlock(stack)
+    for folder in folders:
         try:
             _upload_one(stack, folder)
         except (DeployError, OSError, ValueError, KeyError, IndexError) as error:
@@ -392,6 +490,7 @@ def _forget_unproven(stack) -> None:
 def _prune(stack) -> None:
     check_restic_env(stack.config)
     keep = ["--keep-daily", str(KEEP_DAILY), "--keep-weekly", str(KEEP_WEEKLY)]
+    _unlock(stack)
     _forget_unproven(stack)
     # Grouped by host only: every night has its own path, so grouping by path keeps all.
     select = ["--tag", COMPLETE, "--host", HOST, "--group-by", "host"]
@@ -407,30 +506,35 @@ def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
     parser.add_argument("action", choices=("init", "run", "prune", "list"))
     args = parser.parse_args(argv)
     try:
-        # A restore onto a new server begins with `list`.
-        fresh = Path(os.devnull) if args.action in ("init", "list") else None
-        stack = open_stack(args.config_dir, run, project, fresh=fresh)
-        if args.action == "list":
-            check_restic_env(stack.config)
-            print(restic(stack, "snapshots", "--tag", COMPLETE, "--host", HOST), end="")
-        elif args.action == "init":
-            check_restic_env(stack.config)
-            restic(stack, "init")
-        elif args.action == "run":
-            # One run at a time: they share the pending folders and the repository.
-            with _waiting_lock(stack.state / "backup.lock"):
-                _backup(stack)
-        else:
-            # Never during a restore test, which reads the repository. A long test makes
-            # the prune wait, not the nightly backup.
-            with _waiting_lock(stack.state / "restore-test.lock", LONG_WAIT_SECONDS):
-                with _waiting_lock(stack.state / "backup.lock"):
-                    _prune(stack)
+        with stop_signals(), within(BUDGET_SECONDS.get(args.action, float("inf"))):
+            _act(args, run, project)
     except (DeployError, OSError, ValueError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     print(f"DONE: backup {args.action}")
     return 0
+
+
+def _act(args: argparse.Namespace, run, project: str) -> None:
+    # A restore onto a new server begins with `list`.
+    fresh = Path(os.devnull) if args.action in ("init", "list") else None
+    stack = open_stack(args.config_dir, run, project, fresh=fresh)
+    if args.action == "list":
+        check_restic_env(stack.config)
+        print(restic(stack, "snapshots", "--tag", COMPLETE, "--host", HOST), end="")
+    elif args.action == "init":
+        check_restic_env(stack.config)
+        restic(stack, "init")
+    elif args.action == "run":
+        # One run at a time: they share the pending folders and the repository.
+        with _waiting_lock(stack.state / "backup.lock"):
+            _backup(stack)
+    else:
+        # Never during a restore test, which reads the repository. A long test makes
+        # the prune wait, not the nightly backup.
+        with _waiting_lock(stack.state / "restore-test.lock", LONG_WAIT_SECONDS):
+            with _waiting_lock(stack.state / "backup.lock"):
+                _prune(stack)
 
 
 if __name__ == "__main__":
