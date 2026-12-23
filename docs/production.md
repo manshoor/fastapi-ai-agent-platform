@@ -71,7 +71,12 @@ Ubuntu 24.04. All of this section is [not run].
   (`timedatectl` says so): tokens and certificates depend on it.
 - Docker Engine 25 or newer with the Compose 2.30 (or newer) and buildx plugins, from
   [Docker's repository](https://docs.docker.com/engine/install/ubuntu/).
-- `git`, `gh`, `openssl`, `python3` (3.12). `gh` needs no login.
+- `git`, `openssl`, `python3` (3.12).
+- `gh` 2.68.0 or newer, from
+  [GitHub's apt repository](https://github.com/cli/cli/blob/trunk/docs/install_linux.md).
+  **Not Ubuntu's own package**: 24.04 ships 2.45.0, which cannot verify the images, and the
+  deploy refuses it. Check with `gh --version`. No `gh auth login` is needed: the check was
+  run logged out with 2.108.0 on a Mac; for 2.68.0 this is read from its source, not run.
 
 ```bash
 sudo git clone https://github.com/manshoor/fastapi-ai-agent-platform.git /opt/fastapi
@@ -233,6 +238,16 @@ sudo git checkout --detach <commit>
 sudo python3 scripts/prod_deploy.py deploy <commit>
 ```
 
+Then install the timer units of the new commit: a release may have changed them. [not run]
+
+```bash
+sudo cp docker/systemd/fastapi-* /etc/systemd/system/
+```
+
+```bash
+sudo systemctl daemon-reload
+```
+
 The site is down while the app restarts. The database is dumped to
 `/var/lib/fastapi/backups` first. A failure after the migration starts the previous app
 again. Add `--postgres` to move the database image too, and `--recreate-stores` when the
@@ -281,7 +296,7 @@ Follow [restore.md](restore.md). Two rules:
 - A restore needs an empty database: no tables and no views.
 
 `prod_backup.py list` shows only snapshots tagged `complete`, the ones seen to hold the whole
-dump. Use one of those.
+dump. A restore refuses any other.
 
 A dump that is cut but agrees with its manifest is refused only after `JWT_SECRET` has been
 changed and the database started. No data is written: run again with an older snapshot.
@@ -315,19 +330,23 @@ may be stolen too, the user changes their password. [stand-in]
 openssl rand -hex 32
 ```
 
-**Database password.** The site has errors between the second and the last step. [stand-in]
+**Database password.** Never put it in a command: it would show in the process list and in
+logs. The site has errors between `\password` and the end of the deploy.
+
+Make one, and put it in `prod.env` as `POSTGRES_PASSWORD`, in an editor. [not run]
 
 ```bash
-NEW=$(openssl rand -hex 24)
+openssl rand -hex 24
 ```
 
-```bash
-printf "ALTER ROLE app PASSWORD '%s';\n" "$NEW" | dc exec -T db psql -q -U app -d app
-```
+Then set it in the database: type `\password app` at the prompt, paste it twice, then
+`\q`. [not run]
 
 ```bash
-sudo sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$NEW/" /etc/fastapi/prod.env
+dc exec db psql -U app -d app
 ```
+
+Deploy. [stand-in]
 
 ```bash
 sudo python3 scripts/prod_deploy.py deploy <recorded commit> --recreate-stores
@@ -336,8 +355,12 @@ sudo python3 scripts/prod_deploy.py deploy <recorded commit> --recreate-stores
 **S3 key pair.** Edit `restic.env`, run `sudo python3 scripts/prod_backup.py run`, then
 delete the old pair. [not run]
 
-**Restic password.** `restic key passwd` changes it in the repository; then edit
-`restic.env`. [not run]
+**Restic password.** This changes it in the repository and asks for the new one. Put the new
+one in `restic.env` at once: until then backups fail. [not run]
+
+```bash
+dc --profile ops run --rm restic key passwd
+```
 
 **`ALERT_TO`, `PING_URL`.** Edit `status.env`. The next run reads it. [not run]
 
@@ -360,12 +383,21 @@ lines: `sudo journalctl -u fastapi-status` [not run].
 | `rewrite-unknown` | a call to OpenAI ended without a known result, last 24 h | check OpenAI usage; it is never retried; the user may ask again, which may charge again. Clears after a day |
 | `rewrites-failing` | over 5 failures in an hour | `dc logs worker`; check the OpenAI key, credit and status page |
 | `certificate` | under 21 days left | `sudo python3 scripts/prod_certs.py renew`, `journalctl -u fastapi-certs`. See below |
-| `backup` | no upload for 26 hours | `journalctl -u fastapi-backup`, then `prod_backup.py run` |
+| `backup` | no upload for 26 hours | `journalctl -u fastapi-backup`, then `prod_backup.py run`. A locked repository: see below |
 | `restore-test` | none passed for 8 days | `journalctl -u fastapi-restore-test`, then `prod_restore_test.py` |
 | `prune` | old backups were not pruned for 8 days | `journalctl -u fastapi-prune`, then `prod_backup.py prune` |
 | `disk` | under 10 GiB free | `df -h`, `sudo docker system df`; old images and `backups/nightly` |
 | `lock` | `deploy.lock` is held for over an hour: a deploy, restore, backup or certificate run is stuck, or a large restore is still loading | `ps aux \| grep prod_`; see the run's terminal. The outside ping stops until it clears |
 | `check-<name>` | that check itself broke | run `prod_status.py --print` and read the journal |
+
+**A locked repository.** A killed backup or prune leaves a lock. The next backup or prune
+removes it once it is 30 minutes old; a rerun before that can fail and keeps its dump. To
+remove it by hand, run the same plain `unlock`, which leaves a live lock alone. Never add
+`--remove-all`. [not run]
+
+```bash
+dc --profile ops run --rm restic unlock
+```
 
 While a deploy has left the edge stopped, the certificate timer does not start it, so there
 is **no renewal until the next deploy**. The `certificate` alert comes 21 days before the

@@ -19,7 +19,8 @@ A restore goes into an empty database only. You lose what changed after the back
 
 ## Steps, on a new server
 
-1. Set the server up as for a first deploy: Docker, `gh`, a clone of the repository.
+1. Set the server up as for a first deploy ([production.md](production.md), "Server"):
+   Docker, `gh` 2.68 or newer from GitHub's repository, a clone of the repository.
 2. `sudo python3 scripts/init_prod_env.py --domain <domain>`
 3. Fill in `openai.env`, `mail.env` and `restic.env` in `/etc/fastapi`. `restic.env` needs
    the same repository and password as before.
@@ -33,6 +34,11 @@ A restore goes into an empty database only. You lose what changed after the back
 9. Tell every user to reset their password. A password they changed after the backup is the
    old one again, and whoever knew the old one can sign in until they do.
 10. Delete the accounts that were deleted after the backup, and send new invites.
+11. Take a backup and test it: `sudo python3 scripts/prod_backup.py run`, then
+    `sudo python3 scripts/prod_restore_test.py`, then `sudo python3 scripts/prod_backup.py
+    prune`. **Do not run `init`**: the repository exists.
+12. Install the timers: step 6 of [backup.md](backup.md). Without them this server takes no
+    backups and sends no alerts.
 
 ## On the same server
 
@@ -42,7 +48,7 @@ make a backup of it, or be sure you do not need it.
 1. `sudo python3 scripts/prod_backup.py run`, if the database still answers.
 2. Stop the stack: `sudo docker compose -p fastapi-prod down`. Never add `-v`.
 3. `sudo docker volume rm fastapi-prod_postgres_data`
-4. Continue from step 5 above.
+4. Continue from step 5 above. The timers are already installed; step 12 changes nothing.
 
 ## If a restore stops
 
