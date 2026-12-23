@@ -1046,7 +1046,8 @@ def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
     ],
 )
 def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
-    docker_stand_in(tmp_path, monkeypatch, "exec sleep 30")
+    # Only the step hangs: the daemon answers the clean-up.
+    docker_stand_in(tmp_path, monkeypatch, 'case "$1" in compose) exec sleep 30 ;; esac')
     for name in deploy["TIME_LIMITS"]:
         monkeypatch.setitem(deploy["TIME_LIMITS"], name, 1)
     started = time.monotonic()
@@ -1372,3 +1373,25 @@ def test_a_one_off_that_vanishes_while_looked_at_is_no_fault(dirs):
     server = Vanishing(head=NEW)
     server.oneoffs = {"api", "mailer"}
     assert act(dirs, server, "deploy", NEW) == 0
+
+
+def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
+    """Ending the `compose run` client leaves its container running: a migration could
+    still commit, and a stuck restic keeps its lock on the repository."""
+    log = tmp_path / "docker.log"
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(
+        f'#!/bin/sh\necho "$@" >>{log}\n'
+        'case "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac\n'
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 1)
+    code, _ = deploy["_run"](["docker", "compose", "run", "--rm", "restic", "snapshots"])
+    assert code == 124
+    started, asked, removed = log.read_text().splitlines()
+    mark = started.split("--label ")[1].split()[0]
+    assert started.startswith("compose run --label fastapi.limit=")
+    assert asked == f"ps --all --quiet --filter label={mark}"
+    assert removed == "rm --force left-over"

@@ -20,6 +20,9 @@ readonly PLATFORMS=(amd64 arm64)
 readonly MANIFEST_TYPE=application/vnd.docker.distribution.manifest.v2+json
 readonly INDEX_TYPE=application/vnd.docker.distribution.manifest.list.v2+json
 
+# shellcheck source=.github/scripts/read_pushed.sh
+source "$(dirname "${BASH_SOURCE[0]}")/read_pushed.sh"
+
 fail() {
   echo "publish_images: $1" >&2
   exit 1
@@ -140,15 +143,15 @@ for image in "${IMAGES[@]}"; do
     "dir:$work/$image" "docker://$tag" >&2
 
   index=$(digest_of "$work/$image/manifest.json")
-  skopeo inspect --raw --tls-verify="$tls_verify" "docker://$tag" > "$work/pushed"
-  if [[ "$(digest_of "$work/pushed")" != "$index" ]]; then
-    fail "$tag is not the index that was built"
-  fi
+  read_pushed "$work/pushed" "$index" --raw --tls-verify="$tls_verify" "docker://$tag" ||
+    fail "$tag did not read back as the index that was built"
   for platform in "${PLATFORMS[@]}"; do
     manifest=$(jq -er --arg arch "$platform" \
       '.manifests[] | select(.platform.architecture == $arch) | .digest' "$work/pushed")
-    pushed=$(skopeo inspect --raw --tls-verify="$tls_verify" "docker://$target@$manifest" |
-      jq -er .config.digest)
+    read_pushed "$work/platform" "$manifest" \
+      --raw --tls-verify="$tls_verify" "docker://$target@$manifest" ||
+      fail "could not read back $target $platform"
+    pushed=$(jq -er .config.digest "$work/platform")
     if [[ "$pushed" != "$(digest_of "$work/$image-$platform.config")" ]]; then
       fail "$target $platform config differs from the archive"
     fi

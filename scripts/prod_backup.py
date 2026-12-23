@@ -26,7 +26,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from runpy import run_path
 
@@ -39,6 +39,12 @@ DUMP = "app.dump"
 # The restic snapshots of this stack carry this host name and tag.
 HOST = "fastapi-prod"
 TAG = "nightly"
+# Added once a snapshot is seen to hold the dump and its manifest: restic saves one even when
+# it could not read a file. Only these can be restored, count as kept, or free the dump.
+COMPLETE_TAG = "complete"
+COMPLETE = f"{TAG},{COMPLETE_TAG}"  # both tags
+# An unproven snapshot this old is a leftover of a failed or killed upload.
+UNPROVEN_DAYS = 14
 KEEP_DAILY, KEEP_WEEKLY = 14, 8
 # Left free on top of a dump the size of the database.
 SPARE_BYTES = 2 * 1024**3
@@ -214,7 +220,7 @@ def fetch_snapshot(stack, release: Path, snapshot: str, folder: str = "restore")
     target.mkdir(mode=deploy["PRIVATE_DIR"], exist_ok=True)
     empty_folder(target)
     check_restic_env(stack.config)
-    select = ["--tag", TAG, "--host", HOST, "--target", "/restore"]
+    select = ["--tag", COMPLETE, "--host", HOST, "--target", "/restore"]
     restic(stack, "restore", snapshot, *select, release=release)
     found = list(target.rglob(MANIFEST))
     if len(found) != 1:
@@ -295,15 +301,35 @@ def _stamp(state: Path, created: str) -> None:
     os.utime(stamp, (moment, moment))
 
 
+def _summary(output: str) -> str:
+    """The id of the snapshot that `restic backup --json` says it saved."""
+    for line in reversed(output.strip().splitlines()):
+        if (entry := json.loads(line)).get("message_type") == "summary":
+            return entry["snapshot_id"]
+    raise DeployError("restic reported no snapshot: the dump is kept")
+
+
+def _check_snapshot(stack, snapshot: str, folder: Path) -> None:
+    """Every file of the folder is in the snapshot, whole."""
+    listed = restic(stack, "ls", "--json", snapshot).strip().splitlines()
+    held = {node["name"]: node["size"] for node in map(json.loads, listed) if "size" in node}
+    for file in (folder / DUMP, folder / MANIFEST):
+        if held.get(file.name) != file.stat().st_size:
+            raise DeployError(f"the snapshot does not hold {file.name}: the dump is kept")
+
+
 def _upload_one(stack, folder: Path) -> None:
     inside = f"/backups/nightly/{folder.name}"
     created = json.loads((folder / MANIFEST).read_text())["created"]
     # The dump's own time (restic runs in UTC): kept dumps can go out in any order, and
     # `latest` still means the newest data.
     moment = datetime.fromisoformat(created).strftime("%Y-%m-%d %H:%M:%S")
-    restic(stack, "backup", "--tag", TAG, "--host", HOST, "--time", moment, inside)
+    upload = ["backup", "--json", "--tag", TAG, "--host", HOST, "--time", moment, inside]
+    snapshot = _summary(restic(stack, *upload))
+    _check_snapshot(stack, snapshot, folder)
+    restic(stack, "tag", "--add", COMPLETE_TAG, snapshot)
     # Removed only once the repository itself lists it.
-    listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--path", inside)
+    listed = restic(stack, "snapshots", "--json", "--tag", COMPLETE, "--path", inside)
     if not json.loads(listed.strip().splitlines()[-1]):
         raise DeployError("the repository does not list the upload: the dump is kept")
     shutil.rmtree(folder)
@@ -350,11 +376,26 @@ def _backup(stack) -> None:
         _upload(stack)
 
 
+def _forget_unproven(stack) -> None:
+    listed = restic(stack, "snapshots", "--json", "--tag", TAG, "--host", HOST)
+    before = datetime.now(UTC) - timedelta(days=UNPROVEN_DAYS)
+    old = [
+        found["id"]
+        for found in json.loads(listed.strip().splitlines()[-1]) or []
+        if COMPLETE_TAG not in found.get("tags", [])
+        and datetime.fromisoformat(found["time"]) < before
+    ]
+    if old:
+        restic(stack, "forget", *old)
+
+
 def _prune(stack) -> None:
     check_restic_env(stack.config)
     keep = ["--keep-daily", str(KEEP_DAILY), "--keep-weekly", str(KEEP_WEEKLY)]
+    _forget_unproven(stack)
     # Grouped by host only: every night has its own path, so grouping by path keeps all.
-    restic(stack, "forget", "--tag", TAG, "--host", HOST, "--group-by", "host", *keep, "--prune")
+    select = ["--tag", COMPLETE, "--host", HOST, "--group-by", "host"]
+    restic(stack, "forget", *select, *keep, "--prune")
     restic(stack, "check")
     # Read by prod_status.py: a prune that fails is noticed by the stamp's age.
     (stack.state / "prune.ok").write_text(datetime.now(UTC).isoformat() + "\n")
@@ -371,7 +412,7 @@ def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
         stack = open_stack(args.config_dir, run, project, fresh=fresh)
         if args.action == "list":
             check_restic_env(stack.config)
-            print(restic(stack, "snapshots", "--tag", TAG, "--host", HOST), end="")
+            print(restic(stack, "snapshots", "--tag", COMPLETE, "--host", HOST), end="")
         elif args.action == "init":
             check_restic_env(stack.config)
             restic(stack, "init")

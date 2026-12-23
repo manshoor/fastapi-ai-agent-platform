@@ -438,7 +438,7 @@ def test_an_install_whose_step_fails_keeps_the_old_one(tmp_path, tool):
 def test_a_certificate_command_ends_by_itself(tmp_path, monkeypatch):
     program = tmp_path / "bin" / "docker"
     program.parent.mkdir()
-    program.write_text("#!/bin/sh\nexec sleep 30\n")
+    program.write_text('#!/bin/sh\ncase "$1" in compose) exec sleep 30 ;; esac\n')
     program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
     for name in certs["deploy"]["TIME_LIMITS"]:

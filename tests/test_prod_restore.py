@@ -307,3 +307,21 @@ def test_a_restore_waits_for_an_earlier_load_before_it_looks(dirs):  # noqa: F81
     server = Restoring(dirs[1])
     assert act(dirs, server, "latest") == 0
     assert server.index("flock /tmp/load.lock") < server.index("information_schema")
+
+
+def test_a_dump_of_the_right_size_and_other_content_is_refused(dirs, tmp_path):  # noqa: F811
+    folder = make_backup(tmp_path / "kept")
+    dump = folder / "app.dump"
+    dump.write_bytes(dump.read_bytes()[:-1] + b"?")
+    server = Restoring(dirs[1])
+    assert act(dirs, server, "--folder", str(folder)) != 0
+    assert not server.ran("stop edge") and not server.loads
+
+
+def test_latest_is_the_newest_complete_snapshot(dirs):  # noqa: F811
+    server = Restoring(dirs[1])
+    assert act(dirs, server, "latest") == 0
+    assert (
+        "--tag nightly,complete --host fastapi-prod"
+        in server.lines()[server.index("restic restore")]
+    )

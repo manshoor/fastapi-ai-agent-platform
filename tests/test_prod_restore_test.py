@@ -28,6 +28,8 @@ class Weekly(Server):
             return code, text
         if "restic restore" in line:
             make_backup(self.state / "restore-test" / "backups" / "nightly" / "n1")
+        if "snapshots" in command:
+            return 0, "[]\n"
         if "information_schema" not in line and "SELECT version_num" in line:
             return 0, self.answer + "\n"
         return 0, text
