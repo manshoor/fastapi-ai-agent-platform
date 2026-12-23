@@ -101,10 +101,16 @@ TIME_LIMITS = {"load": 0, "flock": 0, "restic": 43200}
 TIME_LIMITS |= {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
 TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
 TIME_LIMITS |= {"python": 600, "exec": 600}
-# Ended first, so that `compose run` passes it on to its container; then killed.
+# The client is ended, then killed; a `compose run` container is then removed.
 LIMITER = """
-import subprocess, sys
-child = subprocess.Popen(sys.argv[2:])
+import subprocess, sys, uuid
+command = sys.argv[2:]
+mark = ""
+if "run" in command:
+    mark = "fastapi.limit=" + uuid.uuid4().hex
+    at = command.index("run") + 1
+    command[at:at] = ["--label", mark]
+child = subprocess.Popen(command)
 try:
     sys.exit(child.wait(int(sys.argv[1])))
 except subprocess.TimeoutExpired:
@@ -114,6 +120,16 @@ except subprocess.TimeoutExpired:
         child.wait(10)
     except subprocess.TimeoutExpired:
         child.kill()
+    # The client's end does not end its container.
+    if mark:
+        ask = [command[0], "ps", "--all", "--quiet", "--filter", "label=" + mark]
+        try:
+            found = subprocess.run(ask, capture_output=True, text=True, timeout=60)
+            if left := found.stdout.split():
+                remove = [command[0], "rm", "--force", *left]
+                subprocess.run(remove, stdout=subprocess.DEVNULL, timeout=60)
+        except subprocess.TimeoutExpired:
+            print("Docker does not answer: its container may still run", file=sys.stderr)
     sys.exit(124)
 """
 
