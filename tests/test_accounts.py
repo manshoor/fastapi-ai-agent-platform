@@ -525,6 +525,25 @@ async def test_parallel_creates_never_pass_the_item_limit(app, client, account):
     assert accepted.status_code == 201
 
 
+async def test_the_item_limit_admits_exactly_that_many(app, client, account):
+    owner = await account()
+    app.state.settings.item_owner_limit = 3
+
+    async def create():
+        return await client.post("/api/v1/items", headers=owner["headers"], json={"title": "one"})
+
+    accepted = [await create() for _ in range(3)]
+    assert [response.status_code for response in accepted] == [201] * 3
+    refused = await create()
+    assert (refused.status_code, refused.json()) == (409, {"detail": "Item limit reached"})
+
+    # Deleting one frees one place.
+    path = f"/api/v1/items/{accepted[0].json()['id']}"
+    assert (await client.delete(path, headers=owner["headers"])).status_code == 204
+    assert (await create()).status_code == 201
+    assert (await create()).status_code == 409
+
+
 # Invites
 
 
