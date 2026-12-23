@@ -162,3 +162,17 @@ def test_the_test_stack_shares_nothing_with_the_live_one():
     for name, body in test["services"].items():
         assert "ports" not in body and "container_name" not in body, name
     assert test["services"]["restic"]["image"] == live["services"]["restic"]["image"]
+
+
+def test_the_restore_test_and_the_prune_share_a_lock(dirs, monkeypatch):  # noqa: F811
+    """Both catch up at boot after downtime."""
+    taken = []
+    real = weekly["backup"]["_waiting_lock"]
+
+    def looking(path, *arguments):
+        taken.append(path.name)
+        return real(path, *arguments)
+
+    monkeypatch.setitem(weekly["backup"], "_waiting_lock", looking)
+    assert act(dirs, Weekly(dirs[1])) == 0
+    assert taken == ["backup.lock"]

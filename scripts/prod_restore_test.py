@@ -96,7 +96,8 @@ def main(argv: list[str], run=backup["_run"]) -> int:
     try:
         stack = backup["open_stack"](args.config_dir, run, PROJECT)
         stack.stack = STACK
-        with backup["_waiting_lock"](stack.state / "restore-test.lock"):
+        # Shared with backup and prune: after downtime the timers all catch up at once.
+        with backup["_waiting_lock"](stack.state / "backup.lock"):
             _test(stack)
     except (DeployError, OSError, ValueError, KeyError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
