@@ -145,6 +145,13 @@ def _new_key(name: str) -> list[str]:
     return [*key, "-keyout", str(CERTS / f"{name}.key"), "-subj", f"/CN={name}"]
 
 
+def web_sockets() -> str:
+    """Who holds port 80 or 443 on the runner, in any state."""
+    ports = "( sport = :80 or sport = :443 )"
+    command = ["ss", "--no-header", "--tcp", "--udp", "--all", "--numeric", "--processes", ports]
+    return subprocess.run(command, capture_output=True, text=True).stdout.strip() or "nobody"
+
+
 def make_authority() -> None:
     """The test CA, and a server certificate for each fake."""
     CERTS.mkdir(parents=True, exist_ok=True)

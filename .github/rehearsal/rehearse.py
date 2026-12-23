@@ -162,9 +162,10 @@ def issue_certificate(releases: reh_host.Releases) -> None:
     script = str(releases.work / "scripts" / "prod_certs.py")
     arguments = ["issue", "--agree-tos", "--email", "ops@example.com"]
     arguments += ["--server", ACME, "--overlay", str(OVERLAY)]
-    subprocess.run(
-        [sys.executable, script, *arguments], check=True, env=reh_host.host_environment()
-    )
+    command = [sys.executable, script, *arguments]
+    done = subprocess.run(command, env=reh_host.host_environment())
+    if done.returncode:
+        raise RehearsalError(f"prod_certs.py issue answered {done.returncode}")
 
 
 # Deploys
@@ -538,6 +539,7 @@ def main(argv: list[str]) -> int:
         reh_host.publish(releases, images)
 
         step("server setup and certificate")
+        print(f"Ports 80 and 443 before the edge starts: {reh_host.web_sockets()}")
         set_up_server(releases)
         for name in OVERLAYS:
             check_overlay(releases.work / name)
@@ -548,6 +550,7 @@ def main(argv: list[str]) -> int:
     except Exception as error:
         print(f"REHEARSAL FAIL: {reh_host.scrub(str(error))}", file=sys.stderr, flush=True)
         show_logs()
+        print(f"Ports 80 and 443 now:\n{reh_host.web_sockets()}")
         if not isinstance(error, RehearsalError):
             raise
         return 1
