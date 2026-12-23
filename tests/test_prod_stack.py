@@ -307,3 +307,10 @@ def test_a_migration_cannot_be_left_half_applied():
         text = revision.read_text()
         for escape in ("autocommit_block", "CONCURRENTLY", "postgresql_concurrently", "COMMIT"):
             assert escape not in text, f"{revision.name}: {escape}"
+
+
+@pytest.mark.parametrize("name", ["compose.prod.yaml", "compose.restore-test.yaml"])
+def test_the_database_is_healthy_only_when_it_listens_on_tcp(name):
+    """While it initialises, PostgreSQL runs a temporary server on its socket only."""
+    stack = yaml.safe_load((Path(__file__).parents[1] / name).read_text())
+    assert "-h 127.0.0.1" in stack["services"]["db"]["healthcheck"]["test"][-1]
