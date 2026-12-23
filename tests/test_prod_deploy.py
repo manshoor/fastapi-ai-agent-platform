@@ -1348,3 +1348,10 @@ def test_a_dump_gets_more_time_than_other_commands_in_a_container():
     assert limit("exec", "-T", "db", "pg_dump") >= 3600
     assert limit("exec", "-T", "db", "bash", "-c", "count") >= 7200
     assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900
+
+
+def test_a_restic_step_has_a_limit_that_fits_a_first_upload():
+    command = ["docker", "compose", "--profile", "ops", "run", "--rm", "-T", "restic"]
+    for words in (["backup", "/backups"], ["restore", "latest"], ["forget", "--prune"]):
+        limited = deploy["_limited"]([*command, *words])
+        assert 6 * 3600 <= int(limited[4]) <= 24 * 3600

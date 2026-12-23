@@ -96,7 +96,8 @@ SETTLE_SECONDS = 30
 # command left over from a killed run still ends and frees the lock.
 # The first word found wins: a dump and a restore's load are `exec` too. 0 is no limit: a
 # limit ends only the client of `exec`, and the load would go on and commit behind the FAIL.
-TIME_LIMITS = {"load": 0, "flock": 0}
+# restic: a large first upload, and yet a run by hand cannot hang for ever.
+TIME_LIMITS = {"load": 0, "flock": 0, "restic": 43200}
 TIME_LIMITS |= {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
 TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
 TIME_LIMITS |= {"python": 600, "exec": 600}
