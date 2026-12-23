@@ -98,7 +98,7 @@ class _Restorer(deploy["_Deployer"]):
         restored = False
         try:
             folder = folder or backup["fetch_snapshot"](self, self.candidate, snapshot)
-            self._load(folder, app, database)
+            self._load(folder)
             restored = True
         finally:
             # A fetched dump holds every account in the clear: it goes however this ends.
@@ -106,7 +106,7 @@ class _Restorer(deploy["_Deployer"]):
             if (fetched or restored) and (self.state / "restore").is_dir():
                 backup["empty_folder"](self.state / "restore")
 
-    def _load(self, folder: Path, app, database) -> None:
+    def _load(self, folder: Path) -> None:
         # Everything that can be refused without a database, before the site is touched.
         manifest = backup["read_manifest"](folder)
         command = ["run", "--rm", "--no-deps", "migrate", "python", "-c", REVISIONS]

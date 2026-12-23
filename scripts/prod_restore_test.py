@@ -86,7 +86,9 @@ def _test(stack) -> None:
 def _stopped(number: int, frame: object) -> None:
     # systemd's stop or a dropped session. An exception, so that the project and the
     # accounts are still removed.
-    signal.signal(number, signal.SIG_IGN)
+    # Both: a second one must not cut the clean-up.
+    for stop in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(stop, signal.SIG_IGN)
     if number == signal.SIGHUP:
         # The terminal is gone: writing to it would fail the commands still to run.
         gone = os.open(os.devnull, os.O_WRONLY)

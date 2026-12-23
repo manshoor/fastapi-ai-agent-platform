@@ -209,3 +209,33 @@ def test_a_hang_up_still_cleans_up(dirs, monkeypatch):  # noqa: F811
         assert signal.getsignal(signal.SIGHUP) == unhandled
     finally:
         signal.signal(signal.SIGHUP, before)
+
+
+def test_a_second_signal_does_not_cut_the_clean_up(dirs, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(os, "dup2", lambda *arguments: None)
+
+    sent = []
+
+    class Twice(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "up" in command:
+                sent.append(signal.SIGTERM)
+                os.kill(os.getpid(), signal.SIGTERM)
+            # The clean-up at the end, not the one that starts a run.
+            if "down" in command and sent:
+                sent.append(signal.SIGHUP)
+                os.kill(os.getpid(), signal.SIGHUP)
+            return super().__call__(command, output, stdin)
+
+    def unhandled(number, frame):
+        raise AssertionError("not handled")
+
+    before = {n: signal.signal(n, unhandled) for n in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with pytest.raises(SystemExit):
+            act(dirs, Twice(dirs[1]))
+        assert sent == [signal.SIGTERM, signal.SIGHUP]
+        assert not (dirs[1] / "restore-test").exists()
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
