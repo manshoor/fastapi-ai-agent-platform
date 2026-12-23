@@ -117,10 +117,11 @@ class Server:
             if "running" in command:
                 return "" if command[-1] in self.down else f"id-{command[-1]}\n"
             # `ps --all` lists the containers of `compose run` too.
-            extra = f"run-{command[-1]}\n" if command[-1] in self.oneoffs else ""
-            return f"id-{command[-1]}\n{extra}"
-        if "compose.oneoff" in line:
-            return "".join(f"{'True' if c.startswith('run-') else 'False'}\n" for c in command[4:])
+            service = command[-1]
+            found = f"id-{service} fastapi-prod-{service}-1\n"
+            if service in self.oneoffs:
+                found += f"run-{service} fastapi-prod-{service}-run-0a1b2c\n"
+            return found
         if "config" in command and "--hash" in command:
             return f"{command[-1]} hash-{command[-1]}\n"
         if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
@@ -1355,3 +1356,19 @@ def test_a_restic_step_has_a_limit_that_fits_a_first_upload():
     for words in (["backup", "/backups"], ["restore", "latest"], ["forget", "--prune"]):
         limited = deploy["_limited"]([*command, *words])
         assert 6 * 3600 <= int(limited[4]) <= 24 * 3600
+
+
+def test_a_one_off_that_vanishes_while_looked_at_is_no_fault(dirs):
+    """`compose run --rm` removes its container at any moment."""
+
+    class Vanishing(Server):
+        def __call__(self, command, output=None):
+            code, text = super().__call__(command, output)
+            if command[:2] == ["docker", "inspect"] and any(c.startswith("run-") for c in command):
+                return 1, ""
+            return code, text
+
+    installed(dirs)
+    server = Vanishing(head=NEW)
+    server.oneoffs = {"api", "mailer"}
+    assert act(dirs, server, "deploy", NEW) == 0

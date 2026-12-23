@@ -366,12 +366,11 @@ class _Deployer:
 
     def _containers(self, release: Path, service: str) -> list[str]:
         """The service's own containers: not those of `compose run`."""
-        found = self._compose(release, "ps", "--all", "--quiet", service).split()
-        if not found:
-            return []
-        label = '{{index .Config.Labels "com.docker.compose.oneoff"}}'
-        oneoff = self._ok(["docker", "inspect", "--format", label, *found]).split()
-        return [name for name, flag in zip(found, oneoff, strict=False) if flag != "True"]
+        # Told apart by name, as in prod_status.py: a one-off can be gone before a second
+        # question about it.
+        listed = ["ps", "--all", "--format", "{{.ID}} {{.Name}}", service]
+        found = [line.split() for line in self._compose(release, *listed).splitlines()]
+        return [ident for ident, name in found if f"-{service}-run-" not in name]
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0
