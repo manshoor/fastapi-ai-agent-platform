@@ -1,10 +1,14 @@
 """The nightly backup, with Docker and restic faked."""
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import stat
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from runpy import run_path
@@ -62,6 +66,7 @@ class Server:
             )
         if "snapshots" in command:
             proven = {"id": "s1", "time": "2020-01-01T00:00:00Z", "tags": ["nightly", "complete"]}
+            proven["hostname"] = "fastapi-prod"
             found = self.stored or [proven]
             return 0, json.dumps(found if self.listed else []) + "\n"
         if "ps" in command:
@@ -287,16 +292,17 @@ def test_the_prune_waits_out_a_restore_test(dirs, monkeypatch):
         text = (units / f"fastapi-{name}.service").read_text()
         return int(re.search(r"TimeoutStartSec=(\d+)h", text)[1]) * 3600
 
-    assert waits["restore-test.lock"] >= timeout("restore-test")
+    held = run_path(str(SCRIPTS / "prod_restore_test.py"))["HELD_SECONDS"]
+    assert waits["restore-test.lock"] >= held
     assert timeout("prune") >= waits["restore-test.lock"] + 3 * 3600
 
 
 def test_a_snapshot_is_tagged_only_once_its_files_are_in_it(dirs):
     server = Server()
     assert act(dirs, server) == 0
-    order = ["restic backup", "restic ls --json s1", "restic tag --add complete s1"]
-    order += ["restic snapshots --json --tag nightly,complete"]
+    order = ["restic backup", "restic ls", "restic tag", "restic snapshots"]
     positions = [server.index(needle) for needle in order]
+    assert server.lines()[server.index("restic tag")].endswith("--add complete s1")
     assert positions == sorted(positions)
 
 
@@ -320,7 +326,7 @@ def test_an_unproven_snapshot_keeps_the_dump(dirs, failing):
 def test_only_complete_snapshots_are_listed(dirs):
     server = Server()
     assert act(dirs, server, "list") == 0
-    assert server.ran("restic snapshots --tag nightly,complete")
+    assert "--tag nightly,complete" in server.lines()[server.index("restic snapshots")]
 
 
 def test_the_prune_counts_complete_snapshots_and_drops_old_unproven_ones(dirs):
@@ -335,7 +341,7 @@ def test_the_prune_counts_complete_snapshots_and_drops_old_unproven_ones(dirs):
     kept = server.lines()[server.index("--keep-daily")]
     assert "--tag nightly,complete" in kept
     dropped = [c[c.index("forget") + 1 :] for c in server.commands if "forget" in c]
-    assert ["old-broken"] in dropped
+    assert any(ids[-1] == "old-broken" for ids in dropped)
     assert not any("old-good" in ids or "new-broken" in ids for ids in dropped)
 
 
@@ -343,3 +349,137 @@ def test_a_load_is_one_transaction_that_stops_at_an_error():
     command = backup["LOAD"].replace("\\\n", " ")
     (psql,) = [line for line in command.splitlines() if line.startswith("psql ")]
     assert "--single-transaction" in psql and "ON_ERROR_STOP=1" in psql
+
+
+def test_a_stale_lock_is_cleared_before_the_upload_and_the_prune(dirs):
+    """A killed restic leaves its lock, and `tag`, `forget` and `check` need the repository
+    to themselves. `--remove-all` would take a live lock too."""
+    for action, first in (("run", "restic backup"), ("prune", "restic forget")):
+        server = Server()
+        assert act(dirs, server, action) == 0
+        assert server.index("restic unlock") < server.index(first)
+        assert not server.ran("remove-all")
+
+
+def test_every_restic_step_waits_for_a_live_lock(dirs):
+    server = Server()
+    for action in ("run", "prune", "list"):
+        assert act(dirs, server, action) == 0
+    steps = [line for line in server.lines() if "-T restic " in line]
+    assert steps and all("--retry-lock" in line for line in steps)
+
+
+def test_a_failed_unlock_does_not_stop_the_upload(dirs):
+    assert act(dirs, Server(failing="restic unlock")) == 0
+
+
+@pytest.mark.parametrize("action", ["run", "prune"])
+def test_a_run_ends_before_its_unit_does(dirs, monkeypatch, action):
+    """Each step gets what is left of the run, not a limit of its own."""
+    deploy = backup["deploy"]
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 10**8)
+    limits = []
+
+    class Looking(Server):
+        def __call__(self, command, output=None, stdin=None):
+            if "restic" in command:
+                limits.append(int(deploy["_limited"](command)[4]))
+            return super().__call__(command, output, stdin)
+
+    assert act(dirs, Looking(), action) == 0
+    name = {"run": "backup", "prune": "prune"}[action]
+    text = (ROOT / "docker" / "systemd" / f"fastapi-{name}.service").read_text()
+    unit = int(re.search(r"TimeoutStartSec=(\d+)h", text)[1]) * 3600
+    # An hour for the clean-up.
+    assert limits and max(limits) <= unit - 3600
+    assert deploy["_UNTIL"] == []
+
+
+def test_a_lock_wait_is_cut_from_what_is_left(dirs, monkeypatch):
+    monkeypatch.setitem(backup["main"].__globals__, "BUDGET_SECONDS", {"run": 0, "prune": 0})
+    monkeypatch.setattr(time, "sleep", lambda seconds: pytest.fail("it waited"))
+    with open(dirs[1] / "backup.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert act(dirs, Server()) != 0
+
+
+def test_a_stop_signal_ends_the_run_through_its_clean_up(dirs):
+    class Stopped(Server):
+        def __call__(self, command, output=None, stdin=None):
+            if "pg_dump" in command:
+                # The default would end pytest itself.
+                assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+                os.kill(os.getpid(), signal.SIGTERM)
+            return super().__call__(command, output, stdin)
+
+    with pytest.raises(SystemExit):
+        act(dirs, Stopped())
+    assert pending(dirs[1]) == []
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+@pytest.mark.parametrize("uploaded", [True, False])
+def test_a_folder_that_lost_its_dump_does_not_block_later_nights(dirs, capsys, uploaded):
+    """A kill inside the removal of an uploaded folder can leave its manifest behind."""
+    act(dirs, Server(failing="restic backup"))
+    (old,) = pending(dirs[1])
+    (old / "app.dump").unlink()
+    capsys.readouterr()
+
+    class Repository(Server):
+        def __call__(self, command, output=None, stdin=None):
+            # Asked about the broken folder: only the repository knows.
+            if "snapshots" in command and command[-1].endswith(old.name) and not uploaded:
+                self.commands.append(command)
+                return 0, "[]\n"
+            return super().__call__(command, output, stdin)
+
+    server = Repository()
+    assert (act(dirs, server) == 0) is uploaded
+    # No snapshot of a folder with no dump: it would be one more every night.
+    assert not any("backup" in c and c[-1].endswith(old.name) for c in server.commands)
+    assert pending(dirs[1]) == ([] if uploaded else [old])
+    # The new dump goes out either way.
+    assert (dirs[1] / "backup.ok").exists()
+    assert (old.name in capsys.readouterr().err) is not uploaded
+
+
+def test_the_manifest_goes_first(dirs, monkeypatch):
+    """A folder without one is cleared by the next run."""
+    left = []
+
+    def cut(folder, *args, **kwargs):
+        left.extend(sorted(path.name for path in Path(folder).iterdir()))
+        raise OSError("killed")
+
+    monkeypatch.setattr(shutil, "rmtree", cut)
+    assert act(dirs, Server()) != 0
+    assert left == ["app.dump"]
+
+
+def fetch(dirs, server, snapshot):
+    stack = backup["open_stack"](dirs[0], server, "fastapi-prod")
+    return backup["fetch_snapshot"](stack, stack.current, snapshot)
+
+
+@pytest.mark.parametrize(
+    "tags, hostname",
+    [(["nightly"], "fastapi-prod"), (["complete", "nightly"], "another-server"), (None, "")],
+)
+def test_a_named_snapshot_must_be_complete(dirs, tags, hostname):
+    """restic ignores `--tag` and `--host` when it is given an id."""
+    server = Server()
+    server.stored = [{"id": "f" * 64, "tags": tags, "hostname": hostname}]
+    with pytest.raises(backup["DeployError"], match="complete"):
+        fetch(dirs, server, "ffff")
+    assert not server.ran("restic restore")
+
+
+def test_the_checked_snapshot_is_the_one_restored(dirs):
+    server = Server()
+    full = "f" * 64
+    server.stored = [{"id": full, "tags": ["nightly", "complete"], "hostname": "fastapi-prod"}]
+    with pytest.raises(backup["DeployError"], match="manifest"):  # nothing really arrives
+        fetch(dirs, server, "ffff")
+    restored = server.commands[server.index("restic restore")]
+    assert full in restored and "ffff" not in restored

@@ -12,9 +12,7 @@ Standard library only: it runs on the server's own Python.
 """
 
 import argparse
-import os
 import shutil
-import signal
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +26,10 @@ DeployError = deploy["DeployError"]
 PROJECT = "fastapi-restore-test"
 STACK = Path(__file__).resolve().parents[1] / "compose.restore-test.yaml"
 CLEAN_UP = Path(__file__).with_name("prod_restore.sql")
+# The whole run, an hour less than its unit; and the test itself, so that the prune, which
+# waits for it, does not wait in vain.
+BUDGET_SECONDS = 5 * 3600
+HELD_SECONDS = 2 * 3600
 # What a restore must not leave, then what it must keep.
 CHECK = """\
 SELECT (SELECT count(*) FROM ai_jobs WHERE status IN ('pending','leased','calling'))
@@ -83,41 +85,22 @@ def _test(stack) -> None:
     (stack.state / "restore-test.ok").write_text(datetime.now(UTC).isoformat() + "\n")
 
 
-def _stopped(number: int, frame: object) -> None:
-    # systemd's stop or a dropped session. An exception, so that the project and the
-    # accounts are still removed.
-    # Both: a second one must not cut the clean-up.
-    for stop in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(stop, signal.SIG_IGN)
-    if number == signal.SIGHUP:
-        # The terminal is gone: writing to it would fail the commands still to run.
-        gone = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(gone, 1)
-        os.dup2(gone, 2)
-    sys.exit("stopped")
-
-
 def main(argv: list[str], run=backup["_run"]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
     parser.add_argument("--config-dir", type=Path, default=deploy["CONFIG_DIR"])
     args = parser.parse_args(argv)
-    before = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
-    for number, handler in before.items():
-        # `nohup` asks for a hang-up to be ignored.
-        if number != signal.SIGHUP or handler != signal.SIG_IGN:
-            signal.signal(number, _stopped)
     try:
-        stack = backup["open_stack"](args.config_dir, run, PROJECT)
-        stack.stack = STACK
-        # The prune takes it too: it rewrites the repository that this reads.
-        with backup["_waiting_lock"](stack.state / "restore-test.lock"):
-            _test(stack)
+        with backup["stop_signals"](), backup["within"](BUDGET_SECONDS):
+            stack = backup["open_stack"](args.config_dir, run, PROJECT)
+            stack.stack = STACK
+            # The prune takes it too: it rewrites the repository that this reads.
+            lock = stack.state / "restore-test.lock"
+            with backup["_waiting_lock"](lock, backup["LONG_WAIT_SECONDS"]):
+                with backup["within"](HELD_SECONDS):
+                    _test(stack)
     except (DeployError, OSError, ValueError, KeyError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
-    finally:
-        for number, handler in before.items():
-            signal.signal(number, handler)
     print("DONE: restore test")
     return 0
 
