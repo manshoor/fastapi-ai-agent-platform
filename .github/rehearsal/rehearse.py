@@ -57,6 +57,8 @@ DEADLINE_SECONDS = 25 * 60
 # No commit of this repository.
 WRONG_COMMIT = "f" * 40
 ROWS_SECONDS = 60
+# What prod_backup.py says about a snapshot it will not restore.
+NOT_COMPLETE = "is not a complete backup of this server"
 # restic calls a lock stale after 30 minutes.
 STALE_SECONDS = 30 * 60
 LOCK_AGE_SECONDS = STALE_SECONDS + 5 * 60
@@ -397,11 +399,11 @@ def half_snapshot(current: Path) -> None:
     if fetched("latest") != complete:
         raise RehearsalError("`latest` is not the last complete backup")
     must_run(current, "prod_restore_test.py")
-    # Named outright, restic ignores the tag: the manifest check has to refuse it.
+    # Named outright, restic ignores the tag: the script has to check it itself.
     try:
         fetched(newest["id"])
     except script["DeployError"] as error:
-        if "does not match its manifest" not in str(error):
+        if NOT_COMPLETE not in str(error):
             raise RehearsalError(f"the unfinished snapshot: {error}") from None
     else:
         raise RehearsalError("the unfinished snapshot would be restored")
@@ -748,8 +750,12 @@ def data(releases: reh_host.Releases) -> None:
     sh(*compose(), "rm", "--stop", "--force", "db")
     sh("docker", "volume", "rm", f"{PROJECT}_postgres_data")
     # Named by id, a snapshot without the tag is refused, though it holds every file.
-    code, _ = server_script(releases.work, "prod_restore.py", commit, untagged)
-    if not code or (RELEASE_FILE.exists() and recorded("APP") == commit):
+    code, errors = server_script(releases.work, "prod_restore.py", commit, untagged)
+    if (
+        not code
+        or NOT_COMPLETE not in errors
+        or (RELEASE_FILE.exists() and recorded("APP") == commit)
+    ):
         raise RehearsalError("a snapshot without the `complete` tag was restored by id")
     must_run(releases.work, "prod_restore.py", commit, "latest")
 
@@ -881,6 +887,8 @@ def main(argv: list[str]) -> int:
         reh_host.check_untouched(CONFIG_DIR)
         reh_host.check_python(sys.version_info)
         print(f"Server scripts run as root by {sys.executable} {sys.version.split()[0]}")
+        # prod_deploy.py refuses an old one itself; this only says which it was.
+        print(sh("gh", "--version").splitlines()[0])
         # Decided before the rehearsal starts anything, and the summary's first line.
         path = reh_relay.https_path(reh_host.web_sockets())
         summarize(f"**{path.value}**")
