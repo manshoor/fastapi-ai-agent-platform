@@ -135,13 +135,15 @@ def check_wrong_commit(script: dict, config: Path) -> None:
         return script["_run"](command, *rest)
 
     deployer = script["_Deployer"](config, run, script["_fetch"], PROJECT)
-    try:
-        deployer._verified(script["IMAGE"], WRONG_COMMIT)
-    except script["DeployError"] as error:
-        if f"--source-digest {WRONG_COMMIT}" not in str(error):
-            raise RehearsalError(f"refused, but not by the signature check: {error}") from None
-    else:
-        raise RehearsalError("an image was accepted for a commit it was not built from")
+    with reh_host.captured_errors() as said:
+        try:
+            deployer._verified(script["IMAGE"], WRONG_COMMIT)
+            raise RehearsalError("an image was accepted for a commit it was not built from")
+        except script["DeployError"]:
+            pass
+    # `gh`'s own words: any other failure of the command would not prove the check.
+    if f"expected SourceRepositoryDigest to be {WRONG_COMMIT}" not in said[0]:
+        raise RehearsalError("the other commit was not refused by the signature check")
     print("Refused for real: the same image under another commit")
 
 
