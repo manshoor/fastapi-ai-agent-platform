@@ -45,8 +45,8 @@ the server is older than that.
 A killed restic leaves its lock on the repository. The nightly backup and the prune run
 `restic unlock` first, which removes a lock only once it is 30 minutes old, never a live
 one. So a rerun within 30 minutes of the kill can fail on the lock and keep its dump; the
-next one after that completes. A timer's run ends itself within 12 hours (backup), 10
-(prune) or 5 (restore test), an hour before its unit would.
+next one after that completes. A run, by hand or by timer, ends itself within 12 hours
+(backup), 10 (prune) or 5 (restore test), an hour before its unit would.
 
 ## What is not covered
 
