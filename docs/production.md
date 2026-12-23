@@ -207,7 +207,7 @@ The commit that runs now is in `/var/lib/fastapi/release.env`, as `APP_COMMIT`.
 | `the database runs ... not the recorded` | Run the repair command it prints, then deploy again |
 | `the mailer would not start with mail.env` | Fix the setting named above the message |
 | `<service> keeps restarting` | `dc logs --since 10m <service>`, fix, deploy again |
-| `holds the lock` | Wait: a command of a stopped run ends by itself. Each step has a time limit, at most two hours |
+| `holds the lock` | Wait: a command of a stopped run ends by itself. Most steps end within two hours, a restic step within 12, a restore's load only when it is done |
 | `the site is offline` or a killed run | Run the same command again: it first serves the recorded release |
 | `the certificate ends within a day` | Run the `prod_certs.py issue` command it prints, then deploy |
 
@@ -221,6 +221,10 @@ Follow [restore.md](restore.md). Two rules:
 - One restic repository per server. A second server, a test one included, gets its own:
   `latest` picks the newest backup in it, and the prune treats all of it as one history.
 - A restore needs an empty database: no tables and no views.
+
+A restore first waits, up to 3 hours, for a running prune or restore test. A load has no
+time limit. If it says the load `may still be running`, wait until
+`dc exec db flock /tmp/load.lock true` returns before you do anything else.
 
 Passwords changed after the dump was made go back to the
 old ones: tell every user to reset.
@@ -296,7 +300,7 @@ lines: `sudo journalctl -u fastapi-status` [not run].
 | `restore-test` | none passed for 8 days | `journalctl -u fastapi-restore-test`, then `prod_restore_test.py` |
 | `prune` | old backups were not pruned for 8 days | `journalctl -u fastapi-prune`, then `prod_backup.py prune` |
 | `disk` | under 10 GiB free | `df -h`, `sudo docker system df`; old images and `backups/nightly` |
-| `lock` | `deploy.lock` is held for over an hour: a deploy or restore is stuck, or a large restore is still loading (its limit is 2 hours) | `ps aux \| grep prod_`; see the run's terminal. The outside ping stops until it clears |
+| `lock` | `deploy.lock` is held for over an hour: a deploy, restore, backup or certificate run is stuck, or a large restore is still loading | `ps aux \| grep prod_`; see the run's terminal. The outside ping stops until it clears |
 | `check-<name>` | that check itself broke | run `prod_status.py --print` and read the journal |
 
 While a deploy has left the edge stopped, the certificate timer does not start it, so there
