@@ -53,6 +53,7 @@ OVERLAYS = {
     "compose.restore-test.yaml": WORK / "compose.restore-test.rehearsal.yaml",
 }
 DAYS = "2"
+SERVER_PYTHON = (3, 12)
 # Go programs, the Docker daemon among them, keep /etc/hosts for 5 seconds.
 HOSTS_CACHE_SECONDS = 6
 
@@ -76,6 +77,12 @@ def check_runner(environment: dict, uid: int) -> None:
         raise RehearsalError("the rehearsal runs only on a GitHub-hosted runner")
     if uid != 0:
         raise RehearsalError("the rehearsal needs root")
+
+
+def check_python(version: tuple) -> None:
+    """The server scripts run on the server's own Python, Ubuntu 24.04's."""
+    if tuple(version[:2]) != SERVER_PYTHON:
+        raise RehearsalError(f"this Python is {version[0]}.{version[1]}, not the server's 3.12")
 
 
 def secret(value: str) -> str:
@@ -265,12 +272,12 @@ def start_registry() -> None:
 class Releases:
     """A clone whose local `origin` has a `main` with the releases to deploy.
 
-        first -- upgrade -- open_signup -- bad_migration -- main (sets FIRST_RELEASE)
+        first - upgrade - open_signup - bad_migration - next - main (sets FIRST_RELEASE)
 
     The release commits are empty, so every script in them is the code under test.
     """
 
-    NAMES = ("first", "upgrade", "open_signup", "bad_migration")
+    NAMES = ("first", "upgrade", "open_signup", "bad_migration", "next")
 
     def __init__(self, checkout: Path) -> None:
         self.work = WORK / "checkout"
@@ -329,6 +336,8 @@ def build_releases() -> dict[str, str]:
     images["upgrade"] = "rehearsal-app:upgrade"
     images["open_signup"] = "rehearsal-app:open-signup"
     images["bad_migration"] = "rehearsal-app:bad-migration"
+    # A good release after the bad ones: the upgrade's code and schema.
+    images["next"] = images["upgrade"]
 
     added, failing = "9001_rehearsal.py", "9002_rehearsal_fail.py"
     copy = "COPY {} /app/migrations/versions/"

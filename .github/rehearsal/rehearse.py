@@ -8,10 +8,12 @@ real Docker, git and Compose, images pulled by digest. See SUMMARY for what is f
 Python 3.12, standard library only.
 """
 
+import fcntl
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ import reh_checks
 import reh_config
 import reh_flow
 import reh_host
+import reh_signal
 from reh_host import (
     CERTS,
     CONFIG_DIR,
@@ -44,6 +47,7 @@ RELEASE_FILE = STATE_DIR / "release.env"
 ACME = "https://pebble:14000/dir"
 UNSIGNED = "cannot read the signed build record"
 REAL_TRIES = 3
+LOCK_SECONDS = 900
 RETRY_SECONDS = 10
 
 SUMMARY = """\
@@ -309,6 +313,57 @@ def check_units(releases: reh_host.Releases) -> None:
     print(f"systemd accepts {len(units)} units")
 
 
+def interrupted(releases: reh_host.Releases, name: str, action: str, number: int) -> tuple:
+    """The release's deploy or rollback, signalled in the middle of its switch."""
+    commit = releases.checkout(name)
+    child = str(Path(__file__).with_name("reh_child.py"))
+    command = [sys.executable, child, action, commit]
+    marker = STATE_DIR / "edge.stopped"
+    options = {"env": reh_host.host_environment()}
+    code, output = reh_signal.interrupt(command, marker, number, **options)
+    print(reh_host.scrub(output), end="", flush=True)
+    return code, output
+
+
+def wait_for_lock() -> None:
+    """A killed script's last command keeps the deploy lock until it ends."""
+    with open(STATE_DIR / "deploy.lock", "w") as lock:
+        deadline = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise RehearsalError("the deploy lock was never freed") from None
+                time.sleep(1)
+
+
+def stop_signals(releases: reh_host.Releases, account: reh_flow.Account) -> None:
+    """A switch that is stopped goes back; one that is killed is repaired by a rerun."""
+    step("SIGTERM during a switch, then the same command again")
+    first, upcoming = releases.commits["first"], releases.commits["next"]
+    code, output = interrupted(releases, "next", "deploy", signal.SIGTERM)
+    back = "stopped by SIGTERM" in output and "The previous app is running again" in output
+    if code != 1 or not back or recorded("APP") != first:
+        raise RehearsalError("a stopped deploy did not go back")
+    reh_flow.check_data(account)
+    must_deploy(releases, "next")
+    if recorded("APP") != upcoming:
+        raise RehearsalError("the second run did not switch")
+    reh_flow.check_data(account)
+
+    step("a rollback killed during its switch, then run again")
+    code, _ = interrupted(releases, "first", "rollback", signal.SIGKILL)
+    if code != -signal.SIGKILL or not (STATE_DIR / "edge.stopped").exists():
+        raise RehearsalError("the rollback was not killed in the middle of its switch")
+    wait_for_lock()
+    must_deploy(releases, "first", action="rollback")
+    if recorded("APP") != first or (STATE_DIR / "edge.stopped").exists():
+        raise RehearsalError("the second rollback did not finish")
+    reh_flow.check_data(account)
+
+
 # Scenarios
 
 
@@ -322,6 +377,7 @@ def release(releases: reh_host.Releases) -> None:
     step("fresh install")
     must_deploy(releases, "first")
     first_schema = schema()
+    reh_checks.check_stores(compose())
     step("user flow")
     account = reh_flow.journey(new_invite())
 
@@ -356,6 +412,8 @@ def release(releases: reh_host.Releases) -> None:
         raise RehearsalError("rollback did not move only the app")
     reh_flow.check_data(account)
 
+    stop_signals(releases, account)
+
     step("ports, client addresses and outbound access")
     reh_checks.check_ports()
     server = reh_checks.make_client()
@@ -382,15 +440,23 @@ def data(releases: reh_host.Releases) -> None:
     account = reh_flow.journey(new_invite())
     current = STATE_DIR / "current"
 
-    step("backup with restic")
+    step("a failed upload keeps the dump; the next run sends it")
     set_up_backups()
     must_run(current, "prod_backup.py", "init")
     before = table_rows()
     kept = {table: contents(table) for table in ("users", "items")}
+    nightly = STATE_DIR / "backups" / "nightly"
+    # restic can upload data but not the snapshot. Root without capabilities obeys modes.
+    snapshots = reh_host.REPOSITORY_DIR / "snapshots"
+    snapshots.chmod(0o500)
+    code, _ = server_script(current, "prod_backup.py", "run")
+    snapshots.chmod(0o700)
+    if not code or len(list(nightly.glob("*"))) != 1 or (STATE_DIR / "backup.ok").exists():
+        raise RehearsalError("a failed upload did not keep its dump")
     must_run(current, "prod_backup.py", "run")
     if not (STATE_DIR / "backup.ok").is_file():
         raise RehearsalError("the backup left no backup.ok")
-    if list((STATE_DIR / "backups" / "nightly").glob("*")):
+    if list(nightly.glob("*")):
         raise RehearsalError("an uploaded dump was left on the server")
     must_run(current, "prod_backup.py", "prune")
 
@@ -531,6 +597,8 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         reh_host.check_runner(dict(os.environ), os.getuid())
+        reh_host.check_python(sys.version_info)
+        print(f"Server scripts run as root by {sys.executable} {sys.version.split()[0]}")
         step("certificates")
         reh_host.prepare_files()
 

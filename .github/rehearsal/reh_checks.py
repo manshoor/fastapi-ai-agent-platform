@@ -24,6 +24,8 @@ REACHES_OUT = ("worker", "mailer")
 STAYS_IN = ("api", "dispatcher", "db", "redis", "kafka")
 BLOCKED = ("/api/v1/rag/query", "/api/v1/assistant/messages", "/api/v1/residence/demo")
 SAMPLE_SECONDS = 5
+# Where each store keeps data on disk. Redis keeps none, by design.
+STORES = {"db": "/var/lib/postgresql", "redis": None, "kafka": "/var/lib/kafka/data"}
 UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
 
 
@@ -50,6 +52,28 @@ def check_ports() -> None:
     found = published_ports(sh("docker", "ps", "--filter", label, "--format", line))
     if found != PUBLISHED:
         raise RehearsalError(f"published ports: {found}, expected only the edge's 80 and 443")
+
+
+def check_stores(compose: list[str]) -> None:
+    """Each store started first time, without root or capabilities, on a disk volume."""
+    for service, path in STORES.items():
+        inside = [*compose, "exec", "-T", service]
+        status = sh(*inside, "cat", "/proc/1/status")
+        user = int(re.search(r"^Uid:\s+(\d+)", status, re.MULTILINE)[1])
+        bounding = int(re.search(r"^CapBnd:\s+([0-9a-f]+)", status, re.MULTILINE)[1], 16)
+        if not user or bounding:
+            raise RehearsalError(f"{service} runs as root or holds capabilities")
+
+        container = sh(*compose, "ps", "--quiet", service).strip()
+        show = "{{.RestartCount}};{{range .Mounts}}{{.Type}} {{.Destination}};{{end}}"
+        restarts, *mounts = sh("docker", "inspect", "--format", show, container).split(";")
+        if restarts != "0":
+            raise RehearsalError(f"{service} restarted on its first start")
+        if path and f"volume {path}" not in mounts:
+            raise RehearsalError(f"{service} keeps no volume at {path}")
+        if path and sh(*inside, "stat", "-f", "-c", "%T", path).strip() == "tmpfs":
+            raise RehearsalError(f"{service} keeps its data in memory")
+        print(f"{service}: uid {user}, no capabilities, data on {path or 'no disk'}")
 
 
 def _in_client(*command: str) -> str:

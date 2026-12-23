@@ -2,6 +2,7 @@
 
 import ast
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import reh_checks  # noqa: E402
 import reh_config  # noqa: E402
 import reh_flow  # noqa: E402
 import reh_host  # noqa: E402
+import reh_signal  # noqa: E402
 
 PINNED = re.compile(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}")
 RUNNER = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
@@ -223,3 +225,35 @@ def test_the_token_is_sent_only_inside_the_block():
     with reh_host.with_token("t0ken"):
         assert urllib.request._opener.addheaders == [("Authorization", "Bearer t0ken")]
     assert urllib.request._opener is None
+
+
+def test_the_scripts_must_run_on_the_server_python():
+    with pytest.raises(reh_host.RehearsalError):
+        reh_host.check_python((3, 13, 1))
+    reh_host.check_python((3, 12, 3))
+
+
+# A script that marks its switch, then answers a stop signal or dies of it.
+SWITCHING = """
+import pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *a: (print("stopping", flush=True), sys.exit(1)))
+pathlib.Path(sys.argv[1]).touch()
+time.sleep(30)
+"""
+
+
+@pytest.mark.parametrize(
+    ("number", "code", "said"),
+    [(signal.SIGTERM, 1, "stopping"), (signal.SIGKILL, -signal.SIGKILL, "")],
+)
+def test_a_signal_is_sent_once_the_switch_has_begun(tmp_path, number, code, said):
+    marker = tmp_path / "edge.stopped"
+    command = [sys.executable, "-c", SWITCHING, str(marker)]
+    found, output = reh_signal.interrupt(command, marker, number)
+    assert found == code and said in output
+
+
+def test_a_run_that_ends_before_its_switch_is_a_failure(tmp_path):
+    command = [sys.executable, "-c", "print('done')"]
+    with pytest.raises(reh_host.RehearsalError):
+        reh_signal.interrupt(command, tmp_path / "never", signal.SIGTERM)
