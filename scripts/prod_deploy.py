@@ -95,6 +95,9 @@ DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
 # Seconds. A wait left over from a killed run must end, or it holds the lock for ever.
 WAIT_SECONDS = 600
+# `compose ps --all` fails with this when a `compose run` container goes while it lists.
+VANISHED = "No such container"
+LIST_TRIES = 5
 # In the state folder while the edge is stopped on purpose. prod_certs.py reads the name.
 EDGE_STOPPED = "edge.stopped"
 # Between two looks at the containers: long enough for a service that cannot start to show it.
@@ -274,6 +277,12 @@ def _run(
         options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
         command = _limited(command)
     try:
+        if "ps" in command and "--all" in command:
+            # A listing: its caller needs the reason it failed.
+            done = subprocess.run(command, capture_output=True, text=True, **options)
+            with suppress(OSError):
+                sys.stderr.write(done.stderr)
+            return done.returncode, done.stderr if done.returncode else done.stdout
         if stdin is not None:
             with open(stdin, "rb") as source:
                 code, out = _wait(command, stdout=subprocess.PIPE, **options | {"stdin": source})
@@ -445,8 +454,21 @@ class _Deployer:
         # Told apart by name, as in prod_status.py: a one-off can be gone before a second
         # question about it.
         listed = ["ps", "--all", "--format", "{{.ID}} {{.Name}}", service]
-        found = [line.split() for line in self._compose(release, *listed).splitlines()]
+        found = [line.split() for line in self._listing(release, listed).splitlines()]
         return [ident for ident, name in found if f"-{service}-run-" not in name]
+
+    def _listing(self, release: Path, arguments: list[str]) -> str:
+        """Asked again only for a container that vanished: any other error is a failure."""
+        command = self._command(release, *arguments)
+        for tried in range(1, LIST_TRIES + 1):
+            self.stop.check()
+            code, text = self.run(command, None)
+            if not code:
+                return text
+            if VANISHED not in text or tried == LIST_TRIES:
+                break
+        self.stop.check()
+        raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0

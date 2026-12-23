@@ -1478,3 +1478,51 @@ def test_a_script_that_is_stopped_takes_its_run_container_along(tmp_path, monkey
         signal.alarm(0)
         signal.signal(signal.SIGALRM, before)
     assert "rm --force left-over" in log.read_text()
+
+
+GONE = "Error response from daemon: No such container: 0a1b2c\n"
+
+
+class Listing(Server):
+    """`compose ps --all` itself fails when a one-off goes while it lists."""
+
+    def __init__(self, fails: int, message: str = GONE, **options) -> None:
+        super().__init__(**options)
+        self.fails, self.message, self.failed = fails, message, 0
+
+    def __call__(self, command, output=None):
+        listing = command[:2] == ["docker", "compose"] and "ps" in command and "--all" in command
+        if listing and self.failed < self.fails:
+            self.failed += 1
+            self.commands.append(command)
+            return 1, self.message
+        return super().__call__(command, output)
+
+
+def test_a_listing_that_lost_a_one_off_is_asked_again(dirs):
+    installed(dirs)
+    server = Listing(fails=2, head=NEW)
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert server.failed == 2
+    assert release(dirs[1])["APP_COMMIT"] == NEW
+
+
+def test_a_listing_is_not_asked_for_ever(dirs):
+    installed(dirs)
+    server = Listing(fails=10**6, head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_any_other_listing_error_fails_at_once(dirs):
+    installed(dirs)
+    server = Listing(fails=1, message="Cannot connect to the Docker daemon\n", head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_a_failed_listing_says_why(tmp_path, monkeypatch, capfd):
+    """The reason is on stderr: it decides whether to ask again."""
+    docker_stand_in(tmp_path, monkeypatch, "echo No such container: x >&2; exit 1")
+    command = ["docker", "compose", "ps", "--all", "--format", "{{.ID}}", "api"]
+    code, text = deploy["_run"](command)
+    assert code == 1 and "No such container" in text
+    assert "No such container" in capfd.readouterr().err
