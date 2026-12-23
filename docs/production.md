@@ -405,6 +405,9 @@ While a deploy has left the edge stopped, the certificate timer does not start i
 is **no renewal until the next deploy**. The `certificate` alert comes 21 days before the
 end.
 
+A dump that crawls can hold `deploy.lock` for up to 3 hours: no deploy starts until it
+ends.
+
 **Codes that never work.** If people receive codes that never work, the mail server is
 confirming too slowly. The mailer gives up after `SMTP_TIMEOUT_SECONDS` (30, the maximum),
 takes the mail as unsent and sends it again with a new code, which voids the one that

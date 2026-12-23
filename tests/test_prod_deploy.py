@@ -1426,7 +1426,7 @@ def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
     assert started.startswith("compose run --label fastapi.limit=")
     assert asked == f"ps --all --quiet --filter label={mark}"
     # Stopped first: restic then removes its lock.
-    assert stopped == "stop --time 20 left-over"
+    assert stopped == "stop -t 20 left-over"
     assert removed == "rm --force left-over"
 
 
@@ -1458,7 +1458,7 @@ def test_a_stop_signal_removes_the_run_container(tmp_path, monkeypatch):
     limiter.terminate()
     limiter.terminate()
     assert limiter.wait(20) == 143
-    assert "stop --time 20 left-over" in log.read_text()
+    assert "stop -t 20 left-over" in log.read_text()
     assert "rm --force left-over" in log.read_text()
 
 
@@ -1526,3 +1526,58 @@ def test_a_failed_listing_says_why(tmp_path, monkeypatch, capfd):
     code, text = deploy["_run"](command)
     assert code == 1 and "No such container" in text
     assert "No such container" in capfd.readouterr().err
+
+
+# Sends the limiter a stop just as its step has started, before it waits for it.
+STOP_AT_START = """
+import os, signal, subprocess
+
+class Popen(subprocess.Popen):
+    sent = False
+
+    def __init__(self, *arguments, **options):
+        super().__init__(*arguments, **options)
+        if not Popen.sent:
+            Popen.sent = True
+            os.kill(os.getpid(), signal.SIGTERM)
+
+subprocess.Popen = Popen
+"""
+
+
+def test_a_stop_as_a_run_step_starts_still_ends_it(tmp_path, monkeypatch):
+    log = stuck_run(tmp_path, monkeypatch)
+    words = ["run", "--rm", "migrate"]
+    command = deploy["_limited"](["docker", "compose", *words])
+    command[3] = STOP_AT_START + command[3]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    assert done.returncode == 143, done.stderr
+    assert "rm --force left-over" in log.read_text()
+
+
+def test_a_stopped_script_waits_for_its_exec_step(tmp_path, monkeypatch):
+    """Ending the client does not end what runs in the container: the lock stays held."""
+    log = tmp_path / "docker.log"
+    docker_stand_in(tmp_path, monkeypatch, f"sleep 3; echo ended >>{log}")
+
+    def stopped(number, frame):
+        sys.exit("stopped")
+
+    before = signal.signal(signal.SIGALRM, stopped)
+    try:
+        signal.alarm(1)
+        with pytest.raises(SystemExit):
+            deploy["_run"](["docker", "compose", "exec", "-T", "db", "pg_dump"])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert log.read_text() == "ended\n"
+
+
+def test_an_exec_client_still_ends_at_its_limit(tmp_path, monkeypatch):
+    """A handler, not an ignored signal: the client would inherit the latter."""
+    docker_stand_in(tmp_path, monkeypatch, "exec sleep 30")
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "exec", 1)
+    started = time.monotonic()
+    code, _ = deploy["_run"](["docker", "compose", "exec", "-T", "db", "true"])
+    assert code == 124 and time.monotonic() - started < 8

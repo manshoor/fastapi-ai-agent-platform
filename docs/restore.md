@@ -53,3 +53,18 @@ make a backup of it, or be sure you do not need it.
 ## If a restore stops
 
 Run the same command again. If the backup was already loaded, it is not loaded twice.
+
+If it fails because the repository is locked, a killed restic left its lock. A restore does
+not remove it. Once the lock is 30 minutes old, run this and then the restore again. It
+leaves a live lock alone; never add `--remove-all`. On a server that already runs a
+release, with `dc` from [production.md](production.md), "The `dc` shortcut": [not run]
+
+```bash
+dc --profile ops run --rm restic unlock
+```
+
+On a new server `dc` does not work yet. From `/opt/fastapi`: [not run]
+
+```bash
+sudo docker compose -p fastapi-prod --env-file /etc/fastapi/prod.env -f compose.prod.yaml --profile ops run --rm restic unlock
+```

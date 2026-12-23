@@ -142,12 +142,20 @@ if "run" in command:
     mark = "fastapi.limit=" + uuid.uuid4().hex
     at = command.index("run") + 1
     command[at:at] = ["--label", mark]
-# Only a `run` leaves something behind. An `exec` keeps the default: it just ends.
-if mark:
-    for each in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(each, stop)
+# A stop is only noted until the step has started: raising here would leave it running.
+# And for good unless it is a `run`: ending the client of an `exec` does not end what runs
+# in the container, so it is waited for, and the caller's lock with it. A handler rather
+# than SIG_IGN, which the client would inherit.
+noted = []
+for each in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(each, lambda number, frame: noted.append(number))
 child = subprocess.Popen(command)
 try:
+    if mark:
+        for each in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(each, stop)
+        if noted:
+            raise Stopped
     sys.exit(child.wait(int(sys.argv[1])))
 except subprocess.TimeoutExpired:
     print(f"no end after {sys.argv[1]} seconds: stopping it", file=sys.stderr)
@@ -168,7 +176,7 @@ if mark:
         found = subprocess.run(ask, capture_output=True, text=True, timeout=15)
         if left := found.stdout.split():
             # Stopped first: restic then removes its lock on the repository.
-            subprocess.run([command[0], "stop", "--time", "20", *left], timeout=40, **quiet)
+            subprocess.run([command[0], "stop", "-t", "20", *left], timeout=40, **quiet)
             subprocess.run([command[0], "rm", "--force", *left], timeout=15, **quiet)
     except subprocess.TimeoutExpired:
         print("Docker does not answer: its container may still run", file=sys.stderr)
