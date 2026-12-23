@@ -8,7 +8,7 @@ import conftest
 import pytest
 from redis.asyncio import Redis
 from redis.asyncio.connection import parse_url
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 
 from app.config import Settings
@@ -53,3 +53,16 @@ async def test_cleanup_gives_up_on_a_held_lock(app, settings: Settings, monkeypa
         with pytest.raises(DBAPIError, match="statement timeout"):
             async with asyncio.timeout(8):
                 await conftest._empty_database(settings.sqlalchemy_url)
+
+
+async def test_the_app_fixture_leaves_the_whole_pool_connected(app):
+    """A test's concurrent requests must not have to connect within the app's 1 s bound."""
+    engine = app.state.engine
+    new_connections = []
+    event.listen(engine.sync_engine, "connect", lambda *_: new_connections.append(1))
+
+    held = [await engine.connect().start() for _ in range(engine.pool.size())]
+    for connection in held:
+        await connection.close()
+
+    assert new_connections == []
