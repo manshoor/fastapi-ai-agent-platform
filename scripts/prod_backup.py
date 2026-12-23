@@ -331,6 +331,8 @@ def _prune(stack) -> None:
     # Grouped by host only: every night has its own path, so grouping by path keeps all.
     restic(stack, "forget", "--tag", TAG, "--host", HOST, "--group-by", "host", *keep, "--prune")
     restic(stack, "check")
+    # Read by prod_status.py: a prune that fails is noticed by the stamp's age.
+    (stack.state / "prune.ok").write_text(datetime.now(UTC).isoformat() + "\n")
 
 
 def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:

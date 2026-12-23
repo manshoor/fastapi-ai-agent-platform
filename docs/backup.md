@@ -7,7 +7,8 @@
 2. After the first deploy: `sudo python3 scripts/prod_backup.py init`
 3. `sudo python3 scripts/prod_backup.py run`
 4. `sudo python3 scripts/prod_restore_test.py`
-5. Install the timers:
+5. `sudo python3 scripts/prod_backup.py prune`
+6. Install the timers:
 
 ```bash
 sudo cp docker/systemd/fastapi-* /etc/systemd/system/

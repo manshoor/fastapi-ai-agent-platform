@@ -103,7 +103,7 @@ def host(dirs, monkeypatch):  # noqa: F811
     config, state = dirs
     (config / "mail.env").write_text("SMTP_HOST=h\nSMTP_FROM=a@example.test\n")
     (config / "status.env").write_text("ALERT_TO=op@example.test\nPING_URL=https://ping/x\n")
-    for stamp in ("backup.ok", "restore-test.ok"):
+    for stamp in ("backup.ok", "restore-test.ok", "prune.ok"):
         (state / stamp).write_text("x\n")
         os.utime(state / stamp, (NOW, NOW))
     monkeypatch.setattr("time.time", lambda: NOW)
@@ -147,7 +147,7 @@ def test_one_mail_when_it_starts_one_a_day_and_one_when_it_clears(host, monkeypa
     assert len(sent) == 1 and "container-worker" in sent[0][2] and sent.pings == 0
 
     monkeypatch.setattr("time.time", lambda: NOW + 86400)
-    for stamp in ("backup.ok", "restore-test.ok"):
+    for stamp in ("backup.ok", "restore-test.ok", "prune.ok"):
         os.utime(host[1] / stamp, (NOW + 86400, NOW + 86400))
     act(host, server, sent)
     server.states["worker"] = "running healthy"
@@ -205,6 +205,13 @@ def test_a_one_off_container_raises_no_alert(host):
     server, sent = Server(), Sent()
     server.oneoffs = ["p-api-run-0a1b api exited\n", "p-mailer-run-2c3d mailer exited\n"]
     assert act(host, server, sent) == 0 and not sent
+
+
+def test_a_prune_that_has_not_passed_for_8_days_is_reported(host, capsys):
+    old = NOW - 8 * 86400 - 60
+    os.utime(host[1] / "prune.ok", (old, old))
+    sent = Sent()
+    assert act(host, Server(), sent) != 0 and "prune:" in sent[-1][2] and not sent.pings
 
 
 def test_a_held_lock_skips_docker_and_clears_nothing(host, capsys):

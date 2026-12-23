@@ -7,7 +7,7 @@
     containers    every long-running service runs and is not unhealthy
     mail          refused recipients in the mailer's log of the last 24 hours
     site          /health/ready through the edge, certificate checked
-    host          certificate days, last backup, last restore test, free disk
+    host          certificate days, last backup, prune and restore test, free disk
 
 One mail when a problem starts, one a day while it lasts, one when it clears. It is sent
 with the SMTP settings of mail.env to ALERT_TO in status.env. After a run with no problem,
@@ -45,6 +45,7 @@ NETWORK_SECONDS = 15
 CERTIFICATE_DAYS = 21
 BACKUP_HOURS = 26
 RESTORE_TEST_DAYS = 8
+PRUNE_DAYS = 8
 MIN_FREE_BYTES = 10 * 1024**3
 REPEAT_SECONDS = 86400
 # Longer than any deploy or restore should hold the lock.
@@ -164,6 +165,13 @@ def _host_checks(state: Path, run, now: float) -> dict[str, str]:
         RESTORE_TEST_DAYS * 86400,
         "restore-test",
         f"no restore test passed in {RESTORE_TEST_DAYS} days",
+        now,
+    )
+    problems |= _age_problem(
+        state / "prune.ok",
+        PRUNE_DAYS * 86400,
+        "prune",
+        f"no prune of the backups passed in {PRUNE_DAYS} days",
         now,
     )
     free = shutil.disk_usage(state).free

@@ -239,3 +239,10 @@ def test_restic_service():
     assert restic["networks"] == ["backup"]
     others = [b for n, b in stack["services"].items() if n != "restic"]
     assert all("backup" not in body["networks"] for body in others)
+
+
+def test_a_prune_that_passed_is_stamped(dirs):
+    assert act(dirs, Server(failing="restic check"), "prune") != 0
+    assert not (dirs[1] / "prune.ok").exists()
+    assert act(dirs, Server(), "prune") == 0
+    assert (dirs[1] / "prune.ok").exists()
