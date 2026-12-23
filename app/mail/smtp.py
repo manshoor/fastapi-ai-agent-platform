@@ -2,7 +2,9 @@
 
 import contextlib
 import smtplib
+import socket
 import ssl
+import threading
 from email.message import EmailMessage
 from enum import StrEnum
 
@@ -10,6 +12,9 @@ from app.mail.config import MailSettings, SmtpSecurity
 
 # The first status code that means "do not try again".
 PERMANENT_REPLY = 500
+# A send takes about ten replies. All of it gets this many step timeouts, which at the
+# longest SMTP_TIMEOUT_SECONDS is still well inside the mailer's lease.
+SEND_TIMEOUT_STEPS = 4
 
 
 class SmtpStep(StrEnum):
@@ -58,26 +63,83 @@ def compose(settings: MailSettings, recipient: str, subject: str, body: str) -> 
     return message
 
 
-def _connect(settings: MailSettings, context: ssl.SSLContext) -> smtplib.SMTP:
+class _Deadline:
+    """Cuts the connection when one send has taken too long in all.
+
+    The socket timeout restarts with every byte, so it cannot bound a slow server.
+    """
+
+    def __init__(self, seconds: float):
+        self.expired = False
+        self._socket: socket.socket | None = None
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+
+    def __enter__(self) -> "_Deadline":
+        self._timer.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._timer.cancel()
+        with self._lock:
+            if self._socket is not None:
+                self._socket.close()
+                self._socket = None
+
+    def watch(self, sock: socket.socket) -> None:
+        # A duplicate still reaches the connection after TLS has wrapped the original.
+        with self._lock:
+            self._socket = sock.dup()
+            if self.expired:
+                self._cut()
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            self._cut()
+
+    def _cut(self) -> None:
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.shutdown(socket.SHUT_RDWR)
+
+
+class _Watched(smtplib.SMTP):
+    """Hands the raw socket to the deadline before anything is read from it."""
+
+    def __init__(self, deadline: _Deadline, host: str, port: int, **options):
+        self.deadline = deadline
+        super().__init__(host, port, **options)
+
+    def _get_socket(self, host, port, timeout):
+        sock = super()._get_socket(host, port, timeout)
+        self.deadline.watch(sock)
+        return sock
+
+
+class _WatchedTls(smtplib.SMTP_SSL, _Watched):
+    """TLS from the first byte; the socket is watched before the handshake."""
+
+    def __init__(self, deadline: _Deadline, host: str, port: int, **options):
+        self.deadline = deadline
+        smtplib.SMTP_SSL.__init__(self, host, port, **options)
+
+
+def _connect(settings: MailSettings, context: ssl.SSLContext, deadline: _Deadline) -> smtplib.SMTP:
+    address = (deadline, settings.smtp_host, settings.smtp_port)
     if settings.smtp_security is SmtpSecurity.TLS:
-        return smtplib.SMTP_SSL(
-            settings.smtp_host,
-            settings.smtp_port,
-            timeout=settings.smtp_timeout_seconds,
-            context=context,
-        )
-    return smtplib.SMTP(
-        settings.smtp_host, settings.smtp_port, timeout=settings.smtp_timeout_seconds
-    )
+        return _WatchedTls(*address, timeout=settings.smtp_timeout_seconds, context=context)
+    return _Watched(*address, timeout=settings.smtp_timeout_seconds)
 
 
-def _ready(settings: MailSettings) -> smtplib.SMTP:
+def _ready(settings: MailSettings, deadline: _Deadline) -> smtplib.SMTP:
     """A connected, encrypted and signed-in session."""
     # System trust store; SSL_CERT_FILE adds a test authority.
     context = ssl.create_default_context()
     step, server = SmtpStep.CONNECT, None
     try:
-        server = _connect(settings, context)
+        server = _connect(settings, context, deadline)
         if settings.smtp_security is SmtpSecurity.STARTTLS:
             # Raises when the server does not offer it: never fall back to plaintext.
             step = SmtpStep.STARTTLS
@@ -95,13 +157,8 @@ def _ready(settings: MailSettings) -> smtplib.SMTP:
     return server
 
 
-def send(settings: MailSettings, message: EmailMessage) -> None:
-    """Send one mail.
-
-    Raises ServerUnavailable, RecipientRefused, ReplyRefused, or the underlying error
-    when only this mail failed and may succeed later.
-    """
-    server = _ready(settings)
+def _deliver(settings: MailSettings, message: EmailMessage, deadline: _Deadline) -> None:
+    server = _ready(settings, deadline)
     try:
         server.send_message(message)
     except smtplib.SMTPRecipientsRefused as error:
@@ -127,8 +184,38 @@ def send(settings: MailSettings, message: EmailMessage) -> None:
     except OSError as error:
         raise ServerUnavailable(type(error).__name__, SmtpStep.SEND) from None
     else:
-        # The mail is accepted: a failing goodbye must not send it again.
-        with contextlib.suppress(OSError):
+        # The mail is accepted: nothing after this may report it as unsent.
+        with contextlib.suppress(Exception):
             server.quit()
     finally:
         server.close()
+
+
+def send_budget(settings: MailSettings) -> float:
+    """Seconds one whole send may take, however many replies it waits for."""
+    return SEND_TIMEOUT_STEPS * settings.smtp_timeout_seconds
+
+
+def _is_refusal(error: Exception) -> bool:
+    """A 5xx the server did say: the clock does not change what it means."""
+    return isinstance(error, MailError) and (error.code or 0) >= PERMANENT_REPLY
+
+
+def send(settings: MailSettings, message: EmailMessage) -> None:
+    """Send one mail within `send_budget`.
+
+    Returns once the server has accepted the message, even past the budget. A 5xx reply
+    keeps its meaning too; any other failure past the budget is ServerUnavailable.
+
+    Raises ServerUnavailable, RecipientRefused, ReplyRefused, or the underlying error
+    when only this mail failed and may succeed later.
+    """
+    with _Deadline(send_budget(settings)) as deadline:
+        try:
+            _deliver(settings, message, deadline)
+        except Exception as error:
+            if not deadline.expired or _is_refusal(error):
+                raise
+            # Whatever the cut connection looked like, the server was too slow.
+            step = getattr(error, "step", None) or SmtpStep.SEND
+            raise ServerUnavailable("TimeoutError", step) from None
