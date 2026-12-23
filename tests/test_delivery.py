@@ -16,7 +16,7 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 CI = WORKFLOW_DIR / "ci.yml"
 GITOPS = WORKFLOW_DIR / "gitops.yml"
 SCRIPT = ".github/scripts/publish_images.sh"
-GATES = ("lint", "audit", "test", "ai-qa", "image")
+GATES = ("lint", "audit", "test", "ai-qa", "image", "rehearsal")
 
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
@@ -483,8 +483,14 @@ BAD_EDITS = [
     ("run-trigger", rule_triggers, DISPATCH, DISPATCH + "  workflow_run:\n"),
     ("any-branch", rule_triggers, "    branches: [main]", '    branches: ["**"]'),
     ("tag-push", rule_triggers, "    branches: [main]", '    branches: [main]\n    tags: ["*"]'),
-    ("no-gate", rule_publish_gate, "needs: [lint, audit, test, ai-qa, image]", "needs: [lint]"),
+    (
+        "no-gate",
+        rule_publish_gate,
+        "needs: [lint, audit, test, ai-qa, image, rehearsal]",
+        "needs: [lint]",
+    ),
     ("no-audit-gate", rule_publish_gate, "lint, audit, test", "lint, test"),
+    ("no-rehearsal-gate", rule_publish_gate, "image, rehearsal]", "image]"),
     ("audit-or-true", rule_audit_job, AUDIT, AUDIT[:-1] + " || true\n"),
     ("audit-ignored", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    continue-on-error: true\n"),
     ("audit-if", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    if: false\n"),
