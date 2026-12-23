@@ -36,7 +36,10 @@ The timers run the scripts saved with the running release, in `/var/lib/fastapi/
 
 A dump stays on the server until the repository lists it. Each run sends every kept dump,
 newest first, even when it cannot make a new one. A snapshot carries the time of its dump,
-so `latest` is the newest data. The alert after 26 hours means that the newest backup off
+so `latest` is the newest data. restic saves a snapshot even when it
+could not read a file, so a snapshot gets the tag `complete` only once both files are seen in
+it whole. `latest`, `list`, the restore test and the retention count only those, and the dump
+stays on the server until then. The prune removes untagged snapshots after 14 days. The alert after 26 hours means that the newest backup off
 the server is older than that.
 
 ## What is not covered

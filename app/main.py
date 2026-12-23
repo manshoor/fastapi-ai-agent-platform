@@ -325,6 +325,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 application.state.item_cache = ItemCache(redis, runtime_settings)
                 application.state.passwords = PasswordService(runtime_settings)
                 application.state.mail_requests = asyncio.Semaphore(REQUEST_SLOTS)
+                application.state.mail_dropped = 0
                 await application.state.passwords.initialize()
             except Exception as exc:
                 logger.error("Application startup failure exception=%s", type(exc).__name__)

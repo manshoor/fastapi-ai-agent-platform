@@ -1,8 +1,8 @@
 """Email verification and self-service password reset.
 
 `forgot` and `resend` answer before touching the database, so a known and an unknown
-address take the same time. The lookup runs afterwards; a crash or a burst can drop it,
-and the user asks again.
+address take the same time. The lookup runs afterwards and waits for a slot; a crash or
+a burst longer than the wait can drop it, and the user asks again.
 """
 
 import asyncio
@@ -39,6 +39,8 @@ ACCEPTED_DETAIL = "If the account exists, an email is on its way"
 INVALID_CODE = "Invalid or expired code"
 # Lookups running at once per process, so a flood cannot take the database pool.
 REQUEST_SLOTS = 4
+# How long an accepted request waits for one before it is dropped.
+REQUEST_WAIT_SECONDS = 10
 
 
 def _invalid_code() -> HTTPException:
@@ -60,16 +62,23 @@ async def _queue_for(session: AsyncSession, email: str, kind: EmailKind) -> None
 
 async def _request_mail(state: State, email: str, kind: EmailKind) -> None:
     slots: asyncio.Semaphore = state.mail_requests
-    if slots.locked():
-        logger.warning("Mail request dropped: busy")
+    try:
+        async with asyncio.timeout(REQUEST_WAIT_SECONDS):
+            await slots.acquire()
+    except TimeoutError:
+        state.mail_dropped += 1
+        # A total since this process started.
+        logger.warning("Mail request dropped: busy count=%d", state.mail_dropped)
         return
-    async with slots:
-        try:
-            async with state.session_factory() as session:
-                await _queue_for(session, email, kind)
-        except Exception as error:
-            # The response has gone; database errors can quote the address.
-            logger.error("Mail request failed exception=%s", type(error).__name__)
+
+    try:
+        async with state.session_factory() as session:
+            await _queue_for(session, email, kind)
+    except Exception as error:
+        # The response has gone; database errors can quote the address.
+        logger.error("Mail request failed exception=%s", type(error).__name__)
+    finally:
+        slots.release()
 
 
 def _accept(
@@ -137,6 +146,7 @@ async def reset_password(payload: ResetRequest, request: Request, session: Sessi
         )
     )
     await tokens.revoke_all(session, user_id)
+    # A newer mail may be mid-send: its drafted code must not start working after this.
     await void_codes(session, user_id, EmailKind.RESET)
     await drop_waiting_mail(session, user_id, EmailKind.RESET)
     await clear_failures(session, user_id, FailureKind.PASSWORD)

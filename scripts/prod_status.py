@@ -243,7 +243,7 @@ def _long_held(state: Path, held: bool, now: float) -> dict[str, str]:
         since.write_text(f"{now}\n")
     if now - float(since.read_text()) <= LOCK_SECONDS:
         return {}
-    return {"lock": "deploy.lock is held for over an hour: a deploy or restore is stuck"}
+    return {"lock": "deploy.lock is held for over an hour: a step may be stuck"}
 
 
 def check(config: Path, run, site, project: str, now: float) -> tuple[dict[str, str], bool]:

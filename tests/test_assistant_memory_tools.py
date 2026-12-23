@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from uuid import UUID, uuid4
 
 import httpx
@@ -30,6 +31,8 @@ LIMIT = 30
 WRITES_PER_DAY = 40
 NOTE = "I prefer the gym after 19:00"
 ASK = f"Please remember that {NOTE}"
+# Debug logs hold HTTP date headers, whose clock can read like a time in NOTE.
+HTTP_DATE = re.compile(r"[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT")
 
 
 def reply(source: str, quote: str, statement: str = "Noted.") -> dict:
@@ -157,7 +160,7 @@ async def test_remember_stores_a_quote_of_the_message(app, client, resident, sim
     assert [m["text"] for m in await listed(client, owner)] == [NOTE]
     assert await audits(app, "remember") == [("allowed", "ok", {"scope": "resident"})]
     # The note's text is stored sealed only: no log, turn or audit row holds it.
-    assert "19:00" not in caplog.text
+    assert "19:00" not in HTTP_DATE.sub("", caplog.text)
     row = await last_turn(app)
     assert row.memory_count == 0 and row.status == "answered"
 

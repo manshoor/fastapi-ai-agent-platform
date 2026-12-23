@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import re
 import shutil
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
@@ -27,6 +29,10 @@ class Server:
         self.database = database
         self.commands: list[list[str]] = []
         self.listed = True
+        # What `restic ls` shows instead of the truth: name -> size, None for not there.
+        self.holds: dict[str, int | None] = {}
+        self.stored: list[dict] = []
+        self.uploaded = Path()
 
     def __call__(self, command, output=None, stdin=None):
         self.commands.append(command)
@@ -40,8 +46,24 @@ class Server:
         if "pg_restore" in line:
             assert stdin and stdin.read_bytes().startswith(b"PGDMP")
             return 0, COUNTS
+        if "restic" in command and "backup" in command[command.index("restic") + 1 :]:
+            release = [a for a in command if a.endswith("release.env")][0]
+            self.uploaded = Path(release).parent / "backups" / "nightly" / Path(command[-1]).name
+            return 0, json.dumps({"message_type": "summary", "snapshot_id": "s1"}) + "\n"
+        if "ls" in command:
+            sizes = {f.name: f.stat().st_size for f in self.uploaded.iterdir()} | self.holds
+            nodes = [
+                {"struct_type": "node", "type": "file", "name": n, "size": s}
+                for n, s in sizes.items()
+                if s is not None
+            ]
+            return 0, "".join(
+                json.dumps(line) + "\n" for line in [{"struct_type": "snapshot"}, *nodes]
+            )
         if "snapshots" in command:
-            return 0, json.dumps([{"id": "s1"}] if self.listed else []) + "\n"
+            proven = {"id": "s1", "time": "2020-01-01T00:00:00Z", "tags": ["nightly", "complete"]}
+            found = self.stored or [proven]
+            return 0, json.dumps(found if self.listed else []) + "\n"
         if "ps" in command:
             return 0, "id-db\n"
         return 0, ""
@@ -246,3 +268,78 @@ def test_a_prune_that_passed_is_stamped(dirs):
     assert not (dirs[1] / "prune.ok").exists()
     assert act(dirs, Server(), "prune") == 0
     assert (dirs[1] / "prune.ok").exists()
+
+
+def test_the_prune_waits_out_a_restore_test(dirs, monkeypatch):
+    """Both timers catch up at once after downtime, and the test may run for two hours."""
+    waits = {}
+    real = backup["main"].__globals__["_waiting_lock"]
+
+    def looking(path, seconds=backup["LOCK_WAIT_SECONDS"]):
+        waits[path.name] = seconds
+        return real(path, seconds)
+
+    monkeypatch.setitem(backup["main"].__globals__, "_waiting_lock", looking)
+    assert act(dirs, Server(), "prune") == 0
+    units = Path(__file__).parents[1] / "docker" / "systemd"
+
+    def timeout(name):
+        text = (units / f"fastapi-{name}.service").read_text()
+        return int(re.search(r"TimeoutStartSec=(\d+)h", text)[1]) * 3600
+
+    assert waits["restore-test.lock"] >= timeout("restore-test")
+    assert timeout("prune") >= waits["restore-test.lock"] + 3 * 3600
+
+
+def test_a_snapshot_is_tagged_only_once_its_files_are_in_it(dirs):
+    server = Server()
+    assert act(dirs, server) == 0
+    order = ["restic backup", "restic ls --json s1", "restic tag --add complete s1"]
+    order += ["restic snapshots --json --tag nightly,complete"]
+    positions = [server.index(needle) for needle in order]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize(
+    "holds", [{"app.dump": None}, {"app.dump": 3}, {"manifest.json": None}], ids=str
+)
+def test_an_incomplete_snapshot_is_not_tagged_and_the_dump_stays(dirs, holds):
+    server = Server()
+    server.holds = holds
+    assert act(dirs, server) != 0
+    assert not server.ran("restic tag") and not (dirs[1] / "backup.ok").exists()
+    assert (pending(dirs[1])[0] / "app.dump").exists()
+
+
+@pytest.mark.parametrize("failing", ["restic ls", "restic tag"])
+def test_an_unproven_snapshot_keeps_the_dump(dirs, failing):
+    assert act(dirs, Server(failing=failing)) != 0
+    assert pending(dirs[1]) and not (dirs[1] / "backup.ok").exists()
+
+
+def test_only_complete_snapshots_are_listed(dirs):
+    server = Server()
+    assert act(dirs, server, "list") == 0
+    assert server.ran("restic snapshots --tag nightly,complete")
+
+
+def test_the_prune_counts_complete_snapshots_and_drops_old_unproven_ones(dirs):
+    server = Server()
+    old, new = "2020-01-01T02:30:00Z", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    server.stored = [
+        {"id": "old-broken", "time": old, "tags": ["nightly"]},
+        {"id": "old-good", "time": old, "tags": ["nightly", "complete"]},
+        {"id": "new-broken", "time": new, "tags": ["nightly"]},
+    ]
+    assert act(dirs, server, "prune") == 0
+    kept = server.lines()[server.index("--keep-daily")]
+    assert "--tag nightly,complete" in kept
+    dropped = [c[c.index("forget") + 1 :] for c in server.commands if "forget" in c]
+    assert ["old-broken"] in dropped
+    assert not any("old-good" in ids or "new-broken" in ids for ids in dropped)
+
+
+def test_a_load_is_one_transaction_that_stops_at_an_error():
+    command = backup["LOAD"].replace("\\\n", " ")
+    (psql,) = [line for line in command.splitlines() if line.startswith("psql ")]
+    assert "--single-transaction" in psql and "ON_ERROR_STOP=1" in psql

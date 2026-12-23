@@ -180,22 +180,22 @@ docker compose run --rm api python -m app.admin invite revoke INVITE_ID
 
 Mail is sent by a separate process, `python -m app.mail.worker`. The API only writes an `email_outbox` row (account and kind); the mailer creates the code while sending and stores its hash. Normal Compose runs no mailer.
 
-- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
+- `AUTH_EMAIL_VERIFICATION_REQUIRED=true` queues a verification mail at registration and makes rewrites answer `403 {"detail":"Email not verified"}` until the code is submitted. Login and items work without it. Turning it on also blocks rewrites for existing accounts until they ask for a new mail (`email/resend`) and verify. Default `false`. `compose.yaml` does not pass it, because it runs no mailer.
 - The user must be signed in to submit a verification code, and the code must be theirs. Otherwise someone could register another person's address and have that person's click verify the account. A password reset needs no sign-in.
-- A verification code lasts 24 hours, a reset code 30 minutes. Each works once, and a newer code of the same kind replaces it. An account gets at most 3 mails an hour.
+- A verification code lasts 24 hours, a reset code 30 minutes. Each works once. A newer code of the same kind replaces it once the mail server has accepted its mail, so a failed send leaves the earlier code working. An account gets at most 3 mails an hour.
 - A reset revokes every login, verifies the email and clears the account's password failures. A password change voids outstanding reset codes.
-- `forgot` and `resend` answer before looking the address up. A restart or a burst can drop a request; ask again.
-- A failed send is retried with growing delays, at most 15 minutes apart, until the mail is too old: 24 hours for verification, 1 hour for a reset. A retry carries a new code. A retry is dropped unsent when the account has since asked for the same kind of mail. A password change or reset drops waiting reset mail.
+- `forgot` and `resend` answer before looking the address up. An accepted request waits up to 10 s for a free slot. A restart or a longer burst can drop it, logged with a running count; ask again.
+- A failed send is retried with growing delays, at most 15 minutes apart, until the mail is too old: 24 hours for verification, 1 hour for a reset. A retry carries a new code. A waiting mail is dropped unsent when the account has since asked for the same kind of mail. A password change or reset drops waiting reset mail.
 - Only a permanent (5xx) refusal of the recipient (RCPT) fails at once. It counts towards the hourly limit and is logged as `Mail refused kind=... code=...`. A 5xx at any other step is retried, since the account or sender domain may be at fault. Logs hold the exception class, step and status code, never an address or the server's text. Only mail that is too old is deleted before the 7-day purge.
 - While the server cannot be reached, or refuses TLS, the sign-in or the sender, the mailer pauses 30 seconds between tries.
-- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest code works.
+- Known limits: an address with non-ASCII characters may never get mail. With a slow server, two mailers, or an unknown outcome, one mail can be sent twice; only the newest accepted mail's code works.
 
 | Mailer setting | Meaning |
 | --- | --- |
 | `SMTP_HOST`, `SMTP_FROM` | Required. |
 | `SMTP_PORT` / `SMTP_SECURITY` | 587 / `starttls`; or `tls` for implicit TLS. The certificate is always verified against the system trust store (`SSL_CERT_FILE` adds a test authority). There is no plaintext mode. |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Both or neither; ASCII only. |
-| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. |
+| `SMTP_TIMEOUT_SECONDS` | 10; at most 30. Bounds each network step. One whole send gets four times this. |
 | `EMAIL_LINK_BASE_URL` | Optional `https://` base. Mails then also carry `/verify-email#code=…` or `/reset-password#code=…`; your client must submit the code, signed in for verification. |
 | `MAIL_POLL_SECONDS` | 2. |
 
@@ -322,7 +322,7 @@ The only tag is `sha-<40-hex commit>`; there is no `latest`. Pin the digest too.
 
 - `image` builds natively on each platform with no shared cache and a read-only token, imports every entry point, runs `scripts/smoke.py` on the built images through `compose.image.yaml`, checks the simulator, and saves those exact images for one day.
 - `publish-check` (pull requests) runs `.github/scripts/publish_images.sh` against a throwaway registry and pulls both platforms. It runs the script again, expecting the same digests, then moves one tag and expects a refusal with nothing pushed.
-- `publish` (`main` pushes only) needs `lint`, `audit`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest.
+- `publish` (`main` pushes only) needs `lint`, `audit`, `test`, `ai-qa` and `image`. It is the only job with write permissions, and it builds nothing. The same script pushes the saved images, checks that each pushed config digest equals the archive's, and `actions/attest` signs a build record for each index digest. A registry may not serve a new tag at once, so a read after a push that answers `manifest unknown` is tried again, for at most 120 seconds of waiting per run.
 
 A `sha-` tag is never moved. The script reads all three tags before pushing any; if one already names another index, it stops with nothing pushed. Re-running a failed `publish` within a day reuses the saved images, pushes the same bytes again and signs them. After that, re-run all jobs only if no tag was pushed: rebuilt images have other digests, so a commit with some images pushed is refused, and its images stay unsigned. The script compresses the layers again on every run, so a re-run on an updated runner (another skopeo or compression library) can give other layer digests and be refused the same way. The fix in both cases is a new commit on `main`, which publishes normally.
 

@@ -117,10 +117,11 @@ class Server:
             if "running" in command:
                 return "" if command[-1] in self.down else f"id-{command[-1]}\n"
             # `ps --all` lists the containers of `compose run` too.
-            extra = f"run-{command[-1]}\n" if command[-1] in self.oneoffs else ""
-            return f"id-{command[-1]}\n{extra}"
-        if "compose.oneoff" in line:
-            return "".join(f"{'True' if c.startswith('run-') else 'False'}\n" for c in command[4:])
+            service = command[-1]
+            found = f"id-{service} fastapi-prod-{service}-1\n"
+            if service in self.oneoffs:
+                found += f"run-{service} fastapi-prod-{service}-run-0a1b2c\n"
+            return found
         if "config" in command and "--hash" in command:
             return f"{command[-1]} hash-{command[-1]}\n"
         if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
@@ -1045,7 +1046,8 @@ def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
     ],
 )
 def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
-    docker_stand_in(tmp_path, monkeypatch, "exec sleep 30")
+    # Only the step hangs: the daemon answers the clean-up.
+    docker_stand_in(tmp_path, monkeypatch, 'case "$1" in compose) exec sleep 30 ;; esac')
     for name in deploy["TIME_LIMITS"]:
         monkeypatch.setitem(deploy["TIME_LIMITS"], name, 1)
     started = time.monotonic()
@@ -1340,11 +1342,56 @@ def test_a_one_off_container_is_not_the_service(dirs, command):
     assert not server.ran("run-api sha256") and release(dirs[1])["APP_COMMIT"] == command[1]
 
 
-def test_a_dump_and_a_load_get_more_time_than_other_commands_in_a_container():
+def test_a_dump_gets_more_time_than_other_commands_in_a_container():
 
     def limit(*words):
         return int(deploy["_limited"](["docker", "compose", *words])[4])
 
     assert limit("exec", "-T", "db", "pg_dump") >= 3600
-    assert limit("exec", "-T", "db", "bash", "-c", "load", "bash") >= 7200
+    assert limit("exec", "-T", "db", "bash", "-c", "count") >= 7200
     assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900
+
+
+def test_a_restic_step_has_a_limit_that_fits_a_first_upload():
+    command = ["docker", "compose", "--profile", "ops", "run", "--rm", "-T", "restic"]
+    for words in (["backup", "/backups"], ["restore", "latest"], ["forget", "--prune"]):
+        limited = deploy["_limited"]([*command, *words])
+        assert 6 * 3600 <= int(limited[4]) <= 24 * 3600
+
+
+def test_a_one_off_that_vanishes_while_looked_at_is_no_fault(dirs):
+    """`compose run --rm` removes its container at any moment."""
+
+    class Vanishing(Server):
+        def __call__(self, command, output=None):
+            code, text = super().__call__(command, output)
+            if command[:2] == ["docker", "inspect"] and any(c.startswith("run-") for c in command):
+                return 1, ""
+            return code, text
+
+    installed(dirs)
+    server = Vanishing(head=NEW)
+    server.oneoffs = {"api", "mailer"}
+    assert act(dirs, server, "deploy", NEW) == 0
+
+
+def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
+    """Ending the `compose run` client leaves its container running: a migration could
+    still commit, and a stuck restic keeps its lock on the repository."""
+    log = tmp_path / "docker.log"
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(
+        f'#!/bin/sh\necho "$@" >>{log}\n'
+        'case "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac\n'
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 1)
+    code, _ = deploy["_run"](["docker", "compose", "run", "--rm", "restic", "snapshots"])
+    assert code == 124
+    started, asked, removed = log.read_text().splitlines()
+    mark = started.split("--label ")[1].split()[0]
+    assert started.startswith("compose run --label fastapi.limit=")
+    assert asked == f"ps --all --quiet --filter label={mark}"
+    assert removed == "rm --force left-over"
