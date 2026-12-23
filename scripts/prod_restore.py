@@ -160,8 +160,12 @@ def main(argv: list[str], run=backup["_run"], fetch=deploy["_fetch"], project: s
         if not deploy["COMMIT"].fullmatch(args.commit):
             raise DeployError("give the full 40-character commit")
         restorer = _Restorer(args.config_dir, run, fetch, project or deploy["PROJECT"])
-        with deploy["_one_at_a_time"](restorer.state), deploy["_stop_signals"](restorer.stop):
-            restorer.restore(args.commit, args.snapshot, args.folder)
+        # No prune while a snapshot is being restored. Taken before the deploy lock, in the
+        # order of every path that holds two: restore-test, backup, deploy.
+        lock = restorer.state / "restore-test.lock"
+        with backup["_waiting_lock"](lock, backup["LONG_WAIT_SECONDS"]):
+            with deploy["_one_at_a_time"](restorer.state), deploy["_stop_signals"](restorer.stop):
+                restorer.restore(args.commit, args.snapshot, args.folder)
     except (DeployError, OSError, ValueError) as error:
         deploy["_say"](f"FAIL: {error}", sys.stderr)
         if restorer and restorer.switching:

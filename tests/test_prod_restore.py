@@ -229,3 +229,35 @@ def test_a_folder_the_operator_gave_is_kept_when_the_restore_fails(dirs):  # noq
     server = Restoring(dirs[1], failing="pg_restore")
     assert act(dirs, server, "--folder", str(folder)) != 0
     assert folder.exists()
+
+
+def test_a_restore_takes_the_test_lock_before_the_deploy_lock(dirs, monkeypatch):  # noqa: F811
+    """The prune would forget the snapshot being restored. Every path takes the locks in
+    the order restore-test.lock, backup.lock, deploy.lock, so that none can deadlock."""
+    taken = []
+    waiting, deploying = restore["backup"]["_waiting_lock"], restore["deploy"]["_one_at_a_time"]
+
+    def looking(path, *arguments):
+        taken.append(path.name)
+        return waiting(path, *arguments)
+
+    def one(state):
+        taken.append("deploy.lock")
+        return deploying(state)
+
+    monkeypatch.setitem(restore["backup"], "_waiting_lock", looking)
+    monkeypatch.setitem(restore["deploy"], "_one_at_a_time", one)
+    assert act(dirs, Restoring(dirs[1]), "latest") == 0
+    assert taken == ["restore-test.lock", "deploy.lock"]
+
+
+def test_a_restore_does_nothing_while_the_repository_is_in_use(dirs, monkeypatch, capsys):  # noqa: F811
+    import fcntl
+
+    monkeypatch.setitem(restore["backup"], "LONG_WAIT_SECONDS", 0)
+    server = Restoring(dirs[1])
+    with open(dirs[1] / "restore-test.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert act(dirs, server, "latest") != 0
+    assert "restore-test.lock is still held" in capsys.readouterr().err
+    assert not server.ran("restic") and not server.ran("stop edge")

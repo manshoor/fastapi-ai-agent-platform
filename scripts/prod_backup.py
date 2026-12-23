@@ -44,6 +44,8 @@ KEEP_DAILY, KEEP_WEEKLY = 14, 8
 SPARE_BYTES = 2 * 1024**3
 # A deploy holds its lock for minutes; wait rather than skip a night.
 LOCK_WAIT_SECONDS = 1800
+# For restore-test.lock: a restore test or a restore may hold it for hours.
+LONG_WAIT_SECONDS = 3 * 3600
 LOCK_POLL_SECONDS = 5
 
 # Rows per table and the schema revision, read from the dump itself: they cannot differ
@@ -65,7 +67,7 @@ def _run(command: list[str], output: Path | None = None, stdin: Path | None = No
 @contextmanager
 def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[int]:
     with open(path, "w") as lock:
-        deadline = time.monotonic() + seconds
+        deadline, told = time.monotonic() + seconds, False
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -73,6 +75,9 @@ def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[in
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise DeployError(f"{path.name} is still held: try again later") from None
+                if not told:
+                    print(f"waiting for {path.name}", file=sys.stderr, flush=True)
+                    told = True
                 time.sleep(LOCK_POLL_SECONDS)
         yield lock.fileno()
 
