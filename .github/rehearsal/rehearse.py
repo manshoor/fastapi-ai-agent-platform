@@ -44,6 +44,7 @@ RELEASE_FILE = STATE_DIR / "release.env"
 ACME = "https://pebble:14000/dir"
 UNSIGNED = "cannot read the signed build record"
 REAL_TRIES = 3
+RETRY_SECONDS = 10
 
 SUMMARY = """\
 ## Production rehearsal: what is faked and what it does not prove
@@ -98,13 +99,16 @@ def check_real_signature() -> None:
         Path(folder, "prod.env").write_text(settings)
         parts = (script["_run"], script["_fetch"], PROJECT)
         deployer = script["_Deployer"](Path(folder), *parts)
-        for attempt in range(1, REAL_TRIES + 1):
-            try:
-                pin = deployer._verified(script["IMAGE"], reh_host.PUBLISHED)
-                break
-            except script["DeployError"] as error:
-                if attempt == REAL_TRIES:
-                    raise RehearsalError(f"the real signature check failed: {error}") from None
+        # The script's own download and `gh` call; only the request gets the token.
+        with reh_host.with_token(os.environ["GH_TOKEN"]):
+            for attempt in range(1, REAL_TRIES + 1):
+                try:
+                    pin = deployer._verified(script["IMAGE"], reh_host.PUBLISHED)
+                    break
+                except script["DeployError"] as error:
+                    if attempt == REAL_TRIES:
+                        raise RehearsalError(f"the real signature check failed: {error}") from None
+                    time.sleep(RETRY_SECONDS)
     print(f"Verified for real: {pin.image}")
 
 
@@ -527,9 +531,13 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         reh_host.check_runner(dict(os.environ), os.getuid())
-        step("certificates and a published signature")
+        step("certificates")
         reh_host.prepare_files()
-        check_real_signature()
+
+        # Once per run, before ghcr.io is redirected.
+        if argv[0] == "release":
+            step("a published signature")
+            check_real_signature()
 
         step("releases, their images and a local ghcr.io")
         reh_host.pull_fakes()

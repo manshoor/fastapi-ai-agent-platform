@@ -216,3 +216,10 @@ def test_a_mail_server_that_is_still_starting_is_asked_again(monkeypatch):
     monkeypatch.setattr(reh_flow, "_mailpit", mailpit)
     monkeypatch.setattr(reh_flow.time, "sleep", lambda seconds: None)
     assert reh_flow.wait_for_mail("a@example.com", "Code") == "Code: abc"
+
+
+def test_the_token_is_sent_only_inside_the_block():
+    urllib = reh_host.urllib
+    with reh_host.with_token("t0ken"):
+        assert urllib.request._opener.addheaders == [("Authorization", "Bearer t0ken")]
+    assert urllib.request._opener is None

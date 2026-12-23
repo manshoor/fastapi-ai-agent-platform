@@ -15,7 +15,9 @@ import secrets
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 
@@ -131,6 +133,22 @@ def faked_run(real: Callable, signature: Signature) -> Callable:
         return real(with_overlay(command), output, *rest)
 
     return run
+
+
+@contextmanager
+def with_token(token: str) -> Iterator[None]:
+    """Every urllib request made inside carries the token, the scripts' own ones too.
+
+    GitHub limits requests without one per address, and runners share addresses.
+    """
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("Authorization", f"Bearer {token}")]
+    urllib.request.install_opener(opener)
+    try:
+        yield
+    finally:
+        # The next request builds the default again, without the token.
+        urllib.request.install_opener(None)
 
 
 # Certificates and names
