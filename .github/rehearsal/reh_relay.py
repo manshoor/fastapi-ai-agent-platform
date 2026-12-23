@@ -11,6 +11,7 @@ Python 3.12, standard library only.
 import socket
 import threading
 from contextlib import suppress
+from enum import Enum
 
 HTTPS = 443
 CHUNK = 65536
@@ -22,6 +23,19 @@ def holds_https(listing: str) -> bool:
     return any(
         len(f) > 4 and f[1] == "LISTEN" and f[4].rpartition(":")[2] == str(HTTPS) for f in lines
     )
+
+
+class HttpsPath(Enum):
+    EVERY_ADDRESS = "HTTPS path: the production default, 443 on every address."
+    RELAY = (
+        "HTTPS path: relay. This runner already held port 443 before the rehearsal, so the "
+        "edge was published on one address. Publishing 443 on every address is NOT proven here."
+    )
+
+
+def https_path(listing: str) -> HttpsPath:
+    """By what holds 443 before the rehearsal does anything. Later, a busy 443 is a fault."""
+    return HttpsPath.RELAY if holds_https(listing) else HttpsPath.EVERY_ADDRESS
 
 
 def _pass_on(source: socket.socket, target: socket.socket) -> None:

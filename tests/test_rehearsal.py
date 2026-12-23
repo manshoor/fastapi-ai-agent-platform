@@ -18,6 +18,7 @@ import reh_checks  # noqa: E402
 import reh_config  # noqa: E402
 import reh_flow  # noqa: E402
 import reh_host  # noqa: E402
+import reh_load  # noqa: E402
 import reh_relay  # noqa: E402
 import reh_signal  # noqa: E402
 
@@ -284,3 +285,25 @@ def test_the_relay_passes_both_directions_through():
                 upstream.sendall(b"pong")
             assert client.recv(4) == b"pong"
             assert client.recv(4) == b""
+
+
+def test_the_summary_names_the_https_path():
+    free = reh_relay.https_path("nobody")
+    held = reh_relay.https_path("tcp LISTEN 0 1 127.0.0.2:443 0.0.0.0:*")
+    assert free is reh_relay.HttpsPath.EVERY_ADDRESS and held is reh_relay.HttpsPath.RELAY
+    assert "443 on every address" in free.value and "relay" in held.value
+
+
+def test_the_load_fails_when_requests_fail():
+    good = {"users": 20, "requests": 400, "failed": 0, "rewrites": 20}
+    reh_load.check(good)
+    for wrong in ({"users": 19}, {"failed": 21}, {"rewrites": 0}, {"requests": 0}):
+        with pytest.raises(reh_host.RehearsalError):
+            reh_load.check(good | wrong)
+
+
+def test_the_sizing_table_shows_limits_beside_the_peaks():
+    mib = 1024**2
+    table = reh_checks.sizing({"api": 144 * mib}, {"api": 300 * mib}, {"api": 768 * mib}, 900 * mib)
+    assert "| api | 144 | 300 | 768 |" in table
+    assert "| sum of the limits |  |  | 768 |" in table

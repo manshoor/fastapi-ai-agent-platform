@@ -26,6 +26,7 @@ import reh_checks
 import reh_config
 import reh_flow
 import reh_host
+import reh_load
 import reh_relay
 import reh_signal
 from reh_host import (
@@ -49,6 +50,7 @@ ACME = "https://pebble:14000/dir"
 UNSIGNED = "cannot read the signed build record"
 REAL_TRIES = 3
 LOCK_SECONDS = 900
+LOAD_SAMPLE_SECONDS = 2
 RETRY_SECONDS = 10
 
 SUMMARY = """\
@@ -138,14 +140,10 @@ def set_up_server(releases: reh_host.Releases) -> None:
 
 
 def use_relay() -> None:
-    """This runner holds 443 itself: publish the edge on the test client's address."""
+    """This runner held 443 before we began: publish the edge on the test client's address."""
     with (CONFIG_DIR / "prod.env").open("a") as file:
         file.write(f"PROD_HTTPS_PORT={reh_checks.GATEWAY}:443\n")
     reh_relay.start(("127.0.0.1", 443), (reh_checks.GATEWAY, 443))
-    summarize(
-        "**This runner already held port 443**, so HTTPS was published on one address and "
-        "relayed from 127.0.0.1. Publishing 443 on every address is not proven by this job."
-    )
 
 
 def check_overlay(stack: Path) -> None:
@@ -376,6 +374,47 @@ def stop_signals(releases: reh_host.Releases, account: reh_flow.Account) -> None
     reh_flow.check_data(account)
 
 
+def light_load() -> reh_checks.Usage:
+    """20 users for a minute; returns what the stack used meanwhile."""
+    command = ["exec", "-T", "api", "sh", "-c"]
+    command += [f"for _ in $(seq {reh_load.USERS}); do python -m app.admin invite create; done"]
+    lines = sh(*compose(), *command).splitlines()
+    invites = [line.removeprefix("code: ") for line in lines if line.startswith("code: ")]
+    for invite in invites:
+        reh_host.secret(invite)
+
+    for number in range(reh_load.USERS):
+        address = f"{reh_load.address(number)}/24"
+        add = ["addr", "add", address, "dev", "veth-client"]
+        sh("ip", "-n", reh_checks.NAMESPACE, *add)
+
+    script = str(Path(__file__).with_name("reh_load.py"))
+    child = ["ip", "netns", "exec", reh_checks.NAMESPACE, sys.executable, script]
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "text": True}
+    with subprocess.Popen(child, **pipes) as users:
+        users.stdin.write(json.dumps(invites) + "\n")
+        users.stdin.flush()
+        if users.stdout.readline().strip() != "registered":
+            raise RehearsalError("the load's users could not register")
+        # Verified in the database: 20 mail round trips would add nothing here.
+        query(
+            "UPDATE users SET email_verified_at = now()"
+            f" WHERE email LIKE '{reh_load.EMAIL_PREFIX}%'"
+        )
+        usage = reh_checks.Usage(LOAD_SAMPLE_SECONDS)
+        usage.start()
+        users.stdin.write("go\n")
+        users.stdin.flush()
+        output = users.stdout.read()
+    usage.peaks()
+    if users.returncode:
+        raise RehearsalError("the light load stopped")
+    result = json.loads(output.strip().splitlines()[-1])
+    print(f"Load: {result}")
+    reh_load.check(result)
+    return usage
+
+
 # Scenarios
 
 
@@ -425,6 +464,10 @@ def release(releases: reh_host.Releases) -> None:
     reh_flow.check_data(account)
 
     stop_signals(releases, account)
+    one_user = dict(usage.peaks())
+
+    step("light load: 20 users for a minute")
+    loaded = light_load()
 
     step("ports, client addresses and outbound access")
     reh_checks.check_ports()
@@ -433,7 +476,10 @@ def release(releases: reh_host.Releases) -> None:
 
     ids = sh(*compose(), "ps", "--quiet", *reh_checks.SERVICES).split()
     images = sh("docker", "inspect", "--format", "{{.Image}}", *ids).split()
-    summarize(usage.report(sorted(set(images))))
+    limits = reh_checks.memory_limits(ids)
+    summarize(reh_checks.sizing(one_user, loaded.memory, limits, loaded.total))
+    disk = max(usage.disk, loaded.disk)
+    summarize(reh_checks.disk_use(disk, sorted(set(images))))
 
 
 # Changed on purpose by scripts/prod_restore.sql, or by the newer release's migration.
@@ -608,6 +654,9 @@ def main(argv: list[str]) -> int:
         reh_host.check_runner(dict(os.environ), os.getuid())
         reh_host.check_python(sys.version_info)
         print(f"Server scripts run as root by {sys.executable} {sys.version.split()[0]}")
+        # Decided before the rehearsal starts anything, and the summary's first line.
+        path = reh_relay.https_path(reh_host.web_sockets())
+        summarize(f"**{path.value}**")
         step("certificates")
         reh_host.prepare_files()
 
@@ -631,7 +680,7 @@ def main(argv: list[str]) -> int:
         for name in OVERLAYS:
             check_overlay(releases.work / name)
         start_fakes()
-        if reh_relay.holds_https(reh_host.web_sockets()):
+        if path is reh_relay.HttpsPath.RELAY:
             use_relay()
         issue_certificate(releases)
 

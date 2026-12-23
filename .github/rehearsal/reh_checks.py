@@ -151,7 +151,8 @@ def check_outbound(compose: list[str]) -> None:
 class Usage:
     """Samples memory and disk of the production stack; keeps the peaks."""
 
-    def __init__(self) -> None:
+    def __init__(self, seconds: float = SAMPLE_SECONDS) -> None:
+        self.seconds = seconds
         self.memory: dict[str, float] = {}
         self.total = 0.0
         self.disk = 0
@@ -181,25 +182,50 @@ class Usage:
         self.disk = max(self.disk, used)
 
     def _watch(self) -> None:
-        while not self._done.wait(SAMPLE_SECONDS):
+        while not self._done.wait(self.seconds):
             try:
                 self._sample()
             except (OSError, ValueError, KeyError):
                 continue
 
-    def report(self, images: list[str]) -> str:
-        """A table in Markdown: what to size the server by."""
+    def peaks(self) -> dict[str, float]:
+        """Stop sampling, after one last sample."""
         self._done.set()
         self._thread.join()
         self._sample()
-        mib = UNITS["MiB"]
-        lines = ["### Peak use of the production stack", "", "| Service | Memory (MiB) |"]
-        lines += ["|---|---:|"]
-        lines += [f"| {name} | {used / mib:.0f} |" for name, used in sorted(self.memory.items())]
-        lines += [f"| all at once | {self.total / mib:.0f} |", ""]
-        size = ["docker", "image", "inspect", "--format", "{{.Size}}", *images]
-        stored = sum(int(line) for line in sh(*size).split())
-        lines += [f"- Volumes and state folder, peak: {self.disk / mib:.0f} MiB"]
-        lines += [f"- The stack's images: {stored / mib:.0f} MiB"]
-        lines += ["- No load: a few requests from one user. Kafka's data grows with use."]
-        return "\n".join(lines) + "\n"
+        return self.memory
+
+
+def memory_limits(containers: list[str]) -> dict[str, float]:
+    """The configured limit of each running service."""
+    show = '{{index .Config.Labels "com.docker.compose.service"}} {{.HostConfig.Memory}}'
+    lines = sh("docker", "inspect", "--format", show, *containers).splitlines()
+    return {name: float(limit) for name, limit in (line.split() for line in lines)}
+
+
+def sizing(one: dict, load: dict, limits: dict, load_total: float) -> str:
+    """A table in Markdown: what to size the server by."""
+    mib = UNITS["MiB"]
+
+    def cell(values: dict, name: str) -> str:
+        return f"{values[name] / mib:.0f}" if name in values else "-"
+
+    lines = ["### Memory of the production stack (MiB)", ""]
+    lines += ["| Service | peak, one user | peak, 20 users | configured limit |"]
+    lines += ["|---|---:|---:|---:|"]
+    lines += [
+        f"| {name} | {cell(one, name)} | {cell(load, name)} | {cell(limits, name)} |"
+        for name in sorted(limits)
+    ]
+    lines += [f"| all at once, 20 users |  | {load_total / mib:.0f} |  |"]
+    lines += [f"| sum of the limits |  |  | {sum(limits.values()) / mib:.0f} |"]
+    return "\n".join(lines) + "\n"
+
+
+def disk_use(disk: int, images: list[str]) -> str:
+    size = ["docker", "image", "inspect", "--format", "{{.Size}}", *images]
+    stored = sum(int(line) for line in sh(*size).split())
+    lines = [f"- Volumes and state folder, peak: {disk / UNITS['MiB']:.0f} MiB"]
+    lines += [f"- The stack's images: {stored / UNITS['MiB']:.0f} MiB"]
+    lines += ["- 20 users for one minute is no capacity test. Kafka's data grows with use."]
+    return "\n".join(lines) + "\n"
