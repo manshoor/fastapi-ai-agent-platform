@@ -164,18 +164,26 @@ def test_the_test_stack_shares_nothing_with_the_live_one():
     assert test["services"]["restic"]["image"] == live["services"]["restic"]["image"]
 
 
-def test_the_restore_test_and_the_prune_share_a_lock(dirs, monkeypatch):  # noqa: F811
-    """Both catch up at boot after downtime."""
-    taken = []
+def test_the_prune_waits_for_the_restore_test_and_the_backup_does_not(dirs, monkeypatch):  # noqa: F811
+    """After downtime the timers catch up together. A long test must not fail the backup."""
+    locks = {}
     real = weekly["backup"]["_waiting_lock"]
 
     def looking(path, *arguments):
-        taken.append(path.name)
+        locks.setdefault(name, []).append(path.name)
         return real(path, *arguments)
 
+    # run_path hands out a copy of a script's globals: both are patched.
     monkeypatch.setitem(weekly["backup"], "_waiting_lock", looking)
-    assert act(dirs, Weekly(dirs[1])) == 0
-    assert taken == ["backup.lock"]
+    monkeypatch.setitem(weekly["backup"]["main"].__globals__, "_waiting_lock", looking)
+    (dirs[0] / "restic.env").write_text("RESTIC_REPOSITORY=r\nRESTIC_PASSWORD=local-fake\n")
+    name = "test"
+    act(dirs, Weekly(dirs[1]))
+    for name in ("prune", "run"):
+        weekly["backup"]["main"](["--config-dir", str(dirs[0]), name], Weekly(dirs[1]))
+    assert locks["test"] == ["restore-test.lock"]
+    assert locks["prune"] == ["restore-test.lock", "backup.lock"]
+    assert locks["run"][0] == "backup.lock" and "restore-test.lock" not in locks["run"]
 
 
 def test_a_hang_up_still_cleans_up(dirs, monkeypatch):  # noqa: F811
