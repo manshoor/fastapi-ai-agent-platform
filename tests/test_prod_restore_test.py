@@ -262,3 +262,20 @@ def test_the_restore_test_waits_out_a_long_prune_within_its_unit(dirs, monkeypat
     hours = int(unit.split("TimeoutStartSec=")[1].split("h")[0])
     assert waits["restore-test.lock"] + script["HELD_SECONDS"] <= script["BUDGET_SECONDS"]
     assert script["BUDGET_SECONDS"] <= (hours - 1) * 3600
+
+
+def test_the_test_itself_ends_within_the_time_it_holds_the_lock(dirs, monkeypatch):  # noqa: F811
+    """The prune waits that long for it, not for the whole run."""
+    script = weekly["main"].__globals__
+    deploy = script["deploy"]
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 10**8)
+    limits = []
+
+    class Looking(Weekly):
+        def __call__(self, command, output=None, stdin=None):
+            if "restic" in command:
+                limits.append(int(deploy["_limited"](command)[4]))
+            return super().__call__(command, output, stdin)
+
+    assert act(dirs, Looking(dirs[1])) == 0
+    assert limits and max(limits) <= script["HELD_SECONDS"]
