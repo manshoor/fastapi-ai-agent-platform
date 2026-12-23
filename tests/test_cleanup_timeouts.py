@@ -32,7 +32,9 @@ async def test_cleanup_outlasts_a_slow_name_lookup(store: str, settings: Setting
             time.sleep(SLOW_LOOKUP_SECONDS)
         return lookup(host, *args, **kwargs)
 
-    generator = conftest.app.__wrapped__(settings)
+    # Production's bound, not the test stack's longer one: cleanup must not depend on it.
+    strict = settings.model_copy(update={"db_pool_timeout_seconds": 1})
+    generator = conftest.app.__wrapped__(strict)
     try:
         # A leftover key, written while lookups are still fast.
         await checker.set("leftover", b"1")
