@@ -24,7 +24,8 @@ No command here has run on Linux or on a real server. Each block is marked:
 
 The oldest commit the server may run. It must contain the backup scripts: after a rollback
 to an older one, the nightly backup fails. Use the merge commit of pull request 33, or a
-later commit of `main`. [not run]
+later commit of `main`. Run this on your own computer, not on the server: it needs a `gh`
+that is signed in. [not run]
 
 ```bash
 gh pr view 33 --repo manshoor/fastapi-ai-agent-platform --json mergeCommit --jq .mergeCommit.oid
