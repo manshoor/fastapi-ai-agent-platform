@@ -1,0 +1,7 @@
+# Added to compose.restore-test.yaml for the CI rehearsal only: the local restic repository.
+services:
+  restic:
+    volumes:
+      - type: bind
+        source: /var/lib/rehearsal/restic-repo
+        target: /rehearsal/repo

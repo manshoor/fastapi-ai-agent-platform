@@ -16,7 +16,7 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 CI = WORKFLOW_DIR / "ci.yml"
 GITOPS = WORKFLOW_DIR / "gitops.yml"
 SCRIPT = ".github/scripts/publish_images.sh"
-GATES = ("lint", "audit", "test", "ai-qa", "image")
+GATES = ("lint", "audit", "test", "ai-qa", "image", "rehearsal")
 
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
@@ -326,6 +326,53 @@ def rule_audit_job(workflow: dict) -> None:
     assert steps[2:] == [{"run": run} for run in AUDIT_RUNS]
 
 
+def rule_rehearsal_job(workflow: dict) -> None:
+    job = workflow["jobs"]["rehearsal"]
+    # No `if`, `continue-on-error` or permissions: the workflow's read-only token.
+    assert set(job) == {
+        "name",
+        "needs",
+        "runs-on",
+        "timeout-minutes",
+        "strategy",
+        "env",
+        "steps",
+    }
+    assert job["needs"] == "image"
+    assert job["runs-on"] == REHEARSAL_RUNNER
+    assert job["timeout-minutes"] == 30
+    assert job["env"] == {"SCENARIO": "${{ matrix.scenario }}"}
+    # All three scenarios; one place names the architecture: the server may be ARM.
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"scenario": ["release", "data", "faults"], "arch": ["amd64"]},
+    }
+    # These steps and no other, so that it cannot pass without rehearsing.
+    steps = [step | {"uses": _action(step)} if "uses" in step else step for step in job["steps"]]
+    assert steps == REHEARSAL_STEPS
+
+
+REHEARSAL_RUNNER = "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}"
+REHEARSAL_STEPS = [
+    {"uses": "actions/checkout", "with": {"persist-credentials": False}},
+    {
+        "uses": "actions/download-artifact",
+        "with": {"name": "images-${{ matrix.arch }}", "path": "archives"},
+    },
+    {
+        "name": "Load the tested images",
+        "run": 'docker load --input "archives/images-${{ matrix.arch }}.tar"',
+    },
+    {
+        "name": "Rehearse",
+        "env": {"GH_TOKEN": "${{ github.token }}"},
+        "run": (
+            "sudo -H "
+            "--preserve-env=GH_TOKEN,GITHUB_ACTIONS,GITHUB_STEP_SUMMARY,RUNNER_ENVIRONMENT "
+            '/usr/bin/python3 .github/rehearsal/rehearse.py "$SCENARIO"'
+        ),
+    },
+]
 CI_RULES: list[Callable[[dict], None]] = [
     rule_read_only,
     rule_pins,
@@ -337,6 +384,7 @@ CI_RULES: list[Callable[[dict], None]] = [
     rule_gates_cannot_be_skipped,
     rule_image_order,
     rule_audit_job,
+    rule_rehearsal_job,
 ]
 
 
@@ -346,6 +394,13 @@ def test_ci_follows(rule):
 
 
 # Bad edits each rule must reject
+
+REHEARSE = '/usr/bin/python3 .github/rehearsal/rehearse.py "$SCENARIO"'
+LOAD_IMAGES = (
+    "      - name: Load the tested images\n"
+    '        run: docker load --input "archives/images-${{ matrix.arch }}.tar"\n'
+    "      # The token only reads"
+)
 
 SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 CHECKOUT = f"      - uses: actions/checkout@{SHA} # v7.0.1\n"
@@ -483,8 +538,18 @@ BAD_EDITS = [
     ("run-trigger", rule_triggers, DISPATCH, DISPATCH + "  workflow_run:\n"),
     ("any-branch", rule_triggers, "    branches: [main]", '    branches: ["**"]'),
     ("tag-push", rule_triggers, "    branches: [main]", '    branches: [main]\n    tags: ["*"]'),
-    ("no-gate", rule_publish_gate, "needs: [lint, audit, test, ai-qa, image]", "needs: [lint]"),
+    (
+        "no-gate",
+        rule_publish_gate,
+        "needs: [lint, audit, test, ai-qa, image, rehearsal]",
+        "needs: [lint]",
+    ),
     ("no-audit-gate", rule_publish_gate, "lint, audit, test", "lint, test"),
+    ("no-rehearsal-gate", rule_publish_gate, "image, rehearsal]", "image]"),
+    ("rehearsal-does-nothing", rule_rehearsal_job, REHEARSE, "true"),
+    ("rehearsal-failure-ignored", rule_rehearsal_job, REHEARSE, REHEARSE + "; true"),
+    ("rehearsal-step-deleted", rule_rehearsal_job, LOAD_IMAGES, "      # The token only reads"),
+    ("rehearsal-one-scenario", rule_rehearsal_job, "[release, data, faults]", "[release]"),
     ("audit-or-true", rule_audit_job, AUDIT, AUDIT[:-1] + " || true\n"),
     ("audit-ignored", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    continue-on-error: true\n"),
     ("audit-if", rule_audit_job, AUDIT_JOB, AUDIT_JOB + "    if: false\n"),
@@ -955,6 +1020,9 @@ def test_the_throwaway_registry_is_pinned_by_digest():
     assert re.search(
         r"\bregistry:[\w.]+@sha256:[0-9a-f]{64}\b", _commands(_jobs()["publish-check"])
     )
+
+
+# The production rehearsal
 
 
 # Base images
