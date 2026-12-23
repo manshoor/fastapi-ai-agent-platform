@@ -44,6 +44,8 @@ KEEP_DAILY, KEEP_WEEKLY = 14, 8
 SPARE_BYTES = 2 * 1024**3
 # A deploy holds its lock for minutes; wait rather than skip a night.
 LOCK_WAIT_SECONDS = 1800
+# For restore-test.lock: a restore test or a restore may hold it for hours.
+LONG_WAIT_SECONDS = 3 * 3600
 LOCK_POLL_SECONDS = 5
 
 # Rows per table and the schema revision, read from the dump itself: they cannot differ
@@ -65,7 +67,7 @@ def _run(command: list[str], output: Path | None = None, stdin: Path | None = No
 @contextmanager
 def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[int]:
     with open(path, "w") as lock:
-        deadline = time.monotonic() + seconds
+        deadline, told = time.monotonic() + seconds, False
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -73,6 +75,9 @@ def _waiting_lock(path: Path, seconds: float = LOCK_WAIT_SECONDS) -> Iterator[in
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise DeployError(f"{path.name} is still held: try again later") from None
+                if not told:
+                    print(f"waiting for {path.name}", file=sys.stderr, flush=True)
+                    told = True
                 time.sleep(LOCK_POLL_SECONDS)
         yield lock.fileno()
 
@@ -139,6 +144,9 @@ def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
 # it got. Both files then run in one transaction, so the database is empty or neutralised.
 LOAD = r"""set -euo pipefail
 umask 077
+# Held until this shell and all it started are gone: see await_load.
+exec 9>/tmp/load.lock
+flock 9
 # Left by a shell that was killed: it holds every account.
 rm -rf /tmp/restore.*
 work=$(mktemp -d /tmp/restore.XXXXXX)
@@ -164,8 +172,25 @@ def load_dump(
     `comment` becomes the database's comment, in the same transaction.
     """
     rows = json.dumps(manifest["rows"])
-    command = ["exec", "-T", "db", "bash", "-c", LOAD, "bash", clean_up, rows, comment]
-    stack._ok(stack._command(release, *command), stdin=folder / DUMP)
+    # "load" is the script's $0, and marks it as the command without a time limit.
+    command = ["exec", "-T", "db", "bash", "-c", LOAD, "load", clean_up, rows, comment]
+    try:
+        stack._ok(stack._command(release, *command), stdin=folder / DUMP)
+    except DeployError:
+        # A lost client leaves psql running, which can still commit.
+        try:
+            await_load(stack, release)
+        except DeployError:
+            raise DeployError(
+                "the load failed and may still be running in the db container: wait for "
+                "it to end before anything else"
+            ) from None
+        raise
+
+
+def await_load(stack, release: Path) -> None:
+    """Return once no load is running in the database container."""
+    stack._compose(release, "exec", "-T", "db", "flock", "/tmp/load.lock", "true")
 
 
 def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
@@ -357,7 +382,7 @@ def main(argv: list[str], run=_run, project: str = deploy["PROJECT"]) -> int:
         else:
             # Never during a restore test, which reads the repository. A long test makes
             # the prune wait, not the nightly backup.
-            with _waiting_lock(stack.state / "restore-test.lock"):
+            with _waiting_lock(stack.state / "restore-test.lock", LONG_WAIT_SECONDS):
                 with _waiting_lock(stack.state / "backup.lock"):
                     _prune(stack)
     except (DeployError, OSError, ValueError) as error:

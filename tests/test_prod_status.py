@@ -240,6 +240,8 @@ def test_a_lock_held_for_over_an_hour_alerts_and_does_not_ping(host, monkeypatch
         monkeypatch.setattr("time.time", lambda: NOW + 3601)
         assert act(host, Server(), sent) != 0
     assert sent.pings == 1 and "lock:" in sent[-1][2]
+    # A backup or certificate run holds it too.
+    assert "deploy or restore" not in sent[-1][2]
     # Free again: it clears, and a new hold starts from nothing.
     assert act(host, Server(), sent) == 0 and "cleared: lock" in sent[-1][2]
     with open(host[1] / "deploy.lock", "w") as lock:

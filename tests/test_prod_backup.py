@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -246,3 +247,24 @@ def test_a_prune_that_passed_is_stamped(dirs):
     assert not (dirs[1] / "prune.ok").exists()
     assert act(dirs, Server(), "prune") == 0
     assert (dirs[1] / "prune.ok").exists()
+
+
+def test_the_prune_waits_out_a_restore_test(dirs, monkeypatch):
+    """Both timers catch up at once after downtime, and the test may run for two hours."""
+    waits = {}
+    real = backup["main"].__globals__["_waiting_lock"]
+
+    def looking(path, seconds=backup["LOCK_WAIT_SECONDS"]):
+        waits[path.name] = seconds
+        return real(path, seconds)
+
+    monkeypatch.setitem(backup["main"].__globals__, "_waiting_lock", looking)
+    assert act(dirs, Server(), "prune") == 0
+    units = Path(__file__).parents[1] / "docker" / "systemd"
+
+    def timeout(name):
+        text = (units / f"fastapi-{name}.service").read_text()
+        return int(re.search(r"TimeoutStartSec=(\d+)h", text)[1]) * 3600
+
+    assert waits["restore-test.lock"] >= timeout("restore-test")
+    assert timeout("prune") >= waits["restore-test.lock"] + 3 * 3600

@@ -229,3 +229,81 @@ def test_a_folder_the_operator_gave_is_kept_when_the_restore_fails(dirs):  # noq
     server = Restoring(dirs[1], failing="pg_restore")
     assert act(dirs, server, "--folder", str(folder)) != 0
     assert folder.exists()
+
+
+def test_a_restore_takes_the_test_lock_before_the_deploy_lock(dirs, monkeypatch):  # noqa: F811
+    """The prune would forget the snapshot being restored. Every path takes the locks in
+    the order restore-test.lock, backup.lock, deploy.lock, so that none can deadlock."""
+    taken = []
+    waiting, deploying = restore["backup"]["_waiting_lock"], restore["deploy"]["_one_at_a_time"]
+
+    def looking(path, *arguments):
+        taken.append(path.name)
+        return waiting(path, *arguments)
+
+    def one(state):
+        taken.append("deploy.lock")
+        return deploying(state)
+
+    monkeypatch.setitem(restore["backup"], "_waiting_lock", looking)
+    monkeypatch.setitem(restore["deploy"], "_one_at_a_time", one)
+    assert act(dirs, Restoring(dirs[1]), "latest") == 0
+    assert taken == ["restore-test.lock", "deploy.lock"]
+
+
+def test_a_restore_does_nothing_while_the_repository_is_in_use(dirs, monkeypatch, capsys):  # noqa: F811
+    import fcntl
+
+    monkeypatch.setitem(restore["backup"], "LONG_WAIT_SECONDS", 0)
+    server = Restoring(dirs[1])
+    with open(dirs[1] / "restore-test.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert act(dirs, server, "latest") != 0
+    assert "restore-test.lock is still held" in capsys.readouterr().err
+    assert not server.ran("restic") and not server.ran("stop edge")
+
+
+WAIT = "exec -T db flock /tmp/load.lock true"
+
+
+def test_a_load_has_no_time_limit(dirs):  # noqa: F811
+    """Only the client would end: psql could still commit after the script said FAIL."""
+    server = Restoring(dirs[1])
+    assert act(dirs, server, "latest") == 0
+    waiting = [c for c in server.commands if " ".join(c).endswith(WAIT)]
+    for command in [server.loads[0], waiting[0]]:
+        assert restore["deploy"]["_limited"](command) == command
+
+
+def test_a_load_holds_a_lock_in_the_container_from_its_first_step():
+    load = restore["backup"]["LOAD"]
+    assert load.index("exec 9>/tmp/load.lock") < load.index("flock 9") < load.index("rm -rf")
+
+
+def test_a_failed_load_is_reported_only_once_it_has_ended(dirs, capsys):  # noqa: F811
+    server = Restoring(dirs[1], failing="--single-transaction")
+    assert act(dirs, server, "latest") != 0
+    lines = server.lines()
+    load = max(i for i, line in enumerate(lines) if "--single-transaction" in line)
+    assert any(line.endswith(WAIT) for line in lines[load + 1 :])
+    assert "may still be running" not in capsys.readouterr().err
+
+
+def test_a_load_that_cannot_be_waited_for_is_said_to_run(dirs, capsys):  # noqa: F811
+    class Lost(Restoring):
+        def run(self, command, output=None, stdin=None):
+            code, text = super().run(command, output, stdin)
+            line = " ".join(command)
+            # The connection goes with the load: the second wait cannot be made.
+            gone = any("--single-transaction" in one for one in self.lines())
+            return (1, "") if gone and ("flock" in line) else (code, text)
+
+    server = Lost(dirs[1], failing="--single-transaction")
+    assert act(dirs, server, "latest") != 0
+    assert "may still be running" in capsys.readouterr().err
+
+
+def test_a_restore_waits_for_an_earlier_load_before_it_looks(dirs):  # noqa: F811
+    server = Restoring(dirs[1])
+    assert act(dirs, server, "latest") == 0
+    assert server.index("flock /tmp/load.lock") < server.index("information_schema")
