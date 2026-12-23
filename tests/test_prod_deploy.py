@@ -1340,11 +1340,11 @@ def test_a_one_off_container_is_not_the_service(dirs, command):
     assert not server.ran("run-api sha256") and release(dirs[1])["APP_COMMIT"] == command[1]
 
 
-def test_a_dump_and_a_load_get_more_time_than_other_commands_in_a_container():
+def test_a_dump_gets_more_time_than_other_commands_in_a_container():
 
     def limit(*words):
         return int(deploy["_limited"](["docker", "compose", *words])[4])
 
     assert limit("exec", "-T", "db", "pg_dump") >= 3600
-    assert limit("exec", "-T", "db", "bash", "-c", "load", "bash") >= 7200
+    assert limit("exec", "-T", "db", "bash", "-c", "count") >= 7200
     assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900

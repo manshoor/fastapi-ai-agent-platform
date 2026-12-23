@@ -94,8 +94,10 @@ EDGE_STOPPED = "edge.stopped"
 SETTLE_SECONDS = 30
 # Seconds, by the word that names the step. Kept by a process of its own, so that a
 # command left over from a killed run still ends and frees the lock.
-# The first word found wins: a dump and a restore's load are `exec` too.
-TIME_LIMITS = {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
+# The first word found wins: a dump and a restore's load are `exec` too. 0 is no limit: a
+# limit ends only the client of `exec`, and the load would go on and commit behind the FAIL.
+TIME_LIMITS = {"load": 0, "flock": 0}
+TIME_LIMITS |= {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
 TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
 TIME_LIMITS |= {"python": 600, "exec": 600}
 # Ended first, so that `compose run` passes it on to its container; then killed.
@@ -165,6 +167,8 @@ def _limited(command: list[str]) -> list[str]:
     if command[:2] != ["docker", "compose"]:
         return command
     for word, seconds in TIME_LIMITS.items():
+        if word in command and not seconds:
+            return command
         if word in command:
             return [sys.executable, "-I", "-c", LIMITER, str(seconds), *command]
     return command

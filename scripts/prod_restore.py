@@ -129,6 +129,8 @@ class _Restorer(deploy["_Deployer"]):
         self.switching = True
         self._stop(self.candidate, "edge", *deploy["APP_SERVICES"])
         self._up(self.candidate, "--no-deps", "db")
+        # A killed run's load may not have ended: looking now would find the database empty.
+        backup["await_load"](self, self.candidate)
         empty = self._check_empty(self.candidate, digest)
         if empty:
             backup["check_contents"](self, self.candidate, folder, manifest)

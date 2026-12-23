@@ -144,6 +144,9 @@ def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
 # it got. Both files then run in one transaction, so the database is empty or neutralised.
 LOAD = r"""set -euo pipefail
 umask 077
+# Held until this shell and all it started are gone: see await_load.
+exec 9>/tmp/load.lock
+flock 9
 # Left by a shell that was killed: it holds every account.
 rm -rf /tmp/restore.*
 work=$(mktemp -d /tmp/restore.XXXXXX)
@@ -169,8 +172,25 @@ def load_dump(
     `comment` becomes the database's comment, in the same transaction.
     """
     rows = json.dumps(manifest["rows"])
-    command = ["exec", "-T", "db", "bash", "-c", LOAD, "bash", clean_up, rows, comment]
-    stack._ok(stack._command(release, *command), stdin=folder / DUMP)
+    # "load" is the script's $0, and marks it as the command without a time limit.
+    command = ["exec", "-T", "db", "bash", "-c", LOAD, "load", clean_up, rows, comment]
+    try:
+        stack._ok(stack._command(release, *command), stdin=folder / DUMP)
+    except DeployError:
+        # A lost client leaves psql running, which can still commit.
+        try:
+            await_load(stack, release)
+        except DeployError:
+            raise DeployError(
+                "the load failed and may still be running in the db container: wait for "
+                "it to end before anything else"
+            ) from None
+        raise
+
+
+def await_load(stack, release: Path) -> None:
+    """Return once no load is running in the database container."""
+    stack._compose(release, "exec", "-T", "db", "flock", "/tmp/load.lock", "true")
 
 
 def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
