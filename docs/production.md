@@ -16,11 +16,28 @@ No command here has run on Linux or on a real server. Each block is marked:
 
 ## Before the launch day
 
-- `FIRST_RELEASE` in `scripts/prod_deploy.py` is empty, so every deploy and rollback is
-  refused. Set it on `main`, in a pull request, to a commit that contains the backup
-  scripts. An older one leaves the server without backups after a rollback to it.
+- Set `FIRST_RELEASE` (below). While it is empty, every deploy and rollback is refused.
 - Have ready: a Hetzner account, the domain, an OpenAI key made for this app, an SMTP
   account with a verified sender, and an S3 bucket with its own key pair.
+
+### `FIRST_RELEASE`
+
+The oldest commit the server may run. It must contain the backup scripts: after a rollback
+to an older one, the nightly backup fails. Use the merge commit of pull request 33, or a
+later commit of `main`. [not run]
+
+```bash
+gh pr view 33 --repo manshoor/fastapi-ai-agent-platform --json mergeCommit --jq .mergeCommit.oid
+```
+
+On a branch, put all 40 characters into this line of `scripts/prod_deploy.py`, keeping its
+form, then open a pull request and merge it:
+
+```python
+FIRST_RELEASE = "<40-character commit>"
+```
+
+The server reads the line from `origin/main`. Deploy that merge or a later commit.
 
 ## DNS
 
@@ -41,6 +58,10 @@ The first prints the server's address, the second nothing. [not run]
 
 Ubuntu 24.04. All of this section is [not run].
 
+- **At least 8 GB of RAM.** Size by the container limits, not by use: the services that stay
+  up may take 5440 MiB together, deploys, backups and restore tests add containers of up to
+  512 MiB each, and the system needs its own. One 20-user load test, not on a server, used
+  about 905 MiB.
 - SSH with keys only. In `/etc/ssh/sshd_config.d/10-keys.conf` set `PasswordAuthentication no`
   and `PermitRootLogin prohibit-password`, then `sudo systemctl reload ssh`. Keep the first
   session open until a second one has signed in.
@@ -110,7 +131,40 @@ sudo python3 scripts/prod_deploy.py deploy <commit>
 The site answers once the smoke test passes. The script then watches for 30 seconds for a
 service that keeps restarting, and ends with `DONE: deploy <commit>`.
 
-5. Start the backups and the timers: the seven steps in [backup.md](backup.md).
+5. **First alert email**, before any backup exists. It must arrive at `ALERT_TO` and name
+   `backup`, `restore-test` and `prune`. The command ends with status 1. [not run]
+
+```bash
+sudo python3 scripts/prod_status.py
+```
+
+6. **First backup**, then the **first restore test**, then the first prune. `run` and
+   `prune` are [stand-in]; the restore test is [stand-in] with a fake restic; `init` is
+   [not run].
+
+```bash
+sudo python3 scripts/prod_backup.py init
+```
+
+```bash
+sudo python3 scripts/prod_backup.py run
+```
+
+```bash
+sudo python3 scripts/prod_restore_test.py
+```
+
+```bash
+sudo python3 scripts/prod_backup.py prune
+```
+
+7. Run the status check again: an "all clear" mail must arrive. [not run]
+
+```bash
+sudo python3 scripts/prod_status.py
+```
+
+8. Install the timers: step 6 of [backup.md](backup.md). [not run]
 
 ## The `dc` shortcut
 
@@ -210,6 +264,10 @@ The commit that runs now is in `/var/lib/fastapi/release.env`, as `APP_COMMIT`.
 | `holds the lock` | Wait: a command of a stopped run ends by itself. Most steps end within two hours, a restic step within 12, a restore's load only when it is done |
 | `the site is offline` or a killed run | Run the same command again: it first serves the recorded release |
 | `the certificate ends within a day` | Run the `prod_certs.py issue` command it prints, then deploy |
+
+**A kill part way through a deploy** (`kill -9`, a power cut, a reboot) can leave the site
+offline. It stays offline: no timer and no restart policy brings it back. Run the same
+deploy command again.
 
 While a deploy has left the edge stopped (`/var/lib/fastapi/edge.stopped`),
 `prod_certs.py` keeps the app stopped and the site answers 502. Do not delete the file.
