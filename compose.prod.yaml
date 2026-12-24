@@ -134,6 +134,30 @@ services:
     restart: "no"
     logging: *logging
 
+  # Off-server backups. restic.env, typed by the operator, holds the repository and its
+  # password. scripts/prod_backup.py and the restore scripts run it.
+  restic:
+    <<: *hardening
+    profiles: [ops]
+    image: restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a
+    env_file:
+      - path: ${PROD_CONFIG_DIR:-/etc/fastapi}/restic.env
+        format: raw
+        required: false
+    volumes:
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/backups
+        target: /backups
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/restore
+        target: /restore
+        bind: {create_host_path: false}
+    networks: [backup]
+    mem_limit: 512m
+    restart: "no"
+
   db:
     <<: *hardening
     image: ${POSTGRES_IMAGE:-release.invalid/postgres:unset}
@@ -152,7 +176,8 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      # Over TCP: the server that initialises the cluster listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -368,3 +393,4 @@ networks:
   queue: {internal: true}
   egress: {}
   acme: {}
+  backup: {}

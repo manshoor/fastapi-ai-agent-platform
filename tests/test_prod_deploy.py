@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from runpy import run_path
@@ -52,12 +53,17 @@ class Server:
         self.failing = [failing] if isinstance(failing, str) else list(failing or [])
         self.dirty = ""
         self.compose_version = "2.40.0"
+        self.gh_version = "gh version 2.68.0 (2025-03-05)"
         self.issuer = "issuer=C=US, O=Let's Encrypt, CN=E7"
         # A container of this service runs another image than the release names.
         self.wrong_service = ""
         self.wrong_image = "example.invalid/other@sha256:" + "f" * 64
         # The image of the database container, when it is not the recorded one.
         self.database_image = ""
+        self.restarting: set[str] = set()
+        self.crashing: set[str] = set()
+        self.restarts = 0
+        self.oneoffs: set[str] = set()
         # (a part of a command, the signal that arrives while it runs)
         self.signals: list[tuple[str, signal.Signals]] = []
         # Services that are not running, and those the new file would recreate.
@@ -102,6 +108,8 @@ class Server:
         if "imagetools" in command:
             image, commit = command[4].rsplit(":sha-", 1)
             return digest(image, commit) + "\n"
+        if command[:2] == ["gh", "--version"]:
+            return self.gh_version + "\n"
         if line.startswith("docker version"):
             return "29.1.0\n"
         if command[:2] == ["openssl", "x509"]:
@@ -109,13 +117,29 @@ class Server:
         if line.startswith("docker compose version"):
             return self.compose_version + "\n"
         if command[:2] == ["docker", "compose"] and "ps" in command:
-            return (
-                "" if "running" in command and command[-1] in self.down else f"id-{command[-1]}\n"
-            )
+            if "running" in command:
+                return "" if command[-1] in self.down else f"id-{command[-1]}\n"
+            # `ps --all` lists the containers of `compose run` too.
+            service = command[-1]
+            found = f"id-{service} fastapi-prod-{service}-1\n"
+            if service in self.oneoffs:
+                found += f"run-{service} fastapi-prod-{service}-run-0a1b2c\n"
+            return found
         if "config" in command and "--hash" in command:
             return f"{command[-1]} hash-{command[-1]}\n"
         if line.startswith("docker inspect --format {{.Config.Image}} id-db"):
             return (self.database_image or self._pin("POSTGRES_IMAGE")) + "\n"
+        if ".State.Status" in line:
+            if command[-1].startswith("run-"):
+                return "exited 0\n"
+            service = command[-1].removeprefix("id-")
+            if service in self.restarting:
+                return "restarting 3\n"
+            if service in self.crashing:
+                # One more restart at each look.
+                self.restarts += 1
+                return f"running {self.restarts}\n"
+            return "running 0\n"
         if "config-hash" in line:
             service = command[-1].removeprefix("id-")
             return "older\n" if service in self.changed else f"hash-{service}\n"
@@ -465,6 +489,34 @@ def test_an_old_compose_is_refused(dirs):
     assert not server.ran("imagetools")
 
 
+@pytest.mark.parametrize(
+    "version",
+    ["gh version 2.45.0 (2025-07-18 Ubuntu 2.45.0-1ubuntu0.3)", "gh version 2.67.9 (x)", ""],
+)
+@pytest.mark.parametrize("command", ["deploy", "rollback"])
+def test_a_gh_that_cannot_verify_is_refused_before_anything_changes(dirs, capsys, command, version):
+    """Ubuntu's own gh has no `attestation`; before 2.68 it lacks `--source-digest`."""
+    installed(dirs)
+    server = Server(head=NEW if command == "deploy" else OLD)
+    server.gh_version = version
+    assert act(dirs, server, command, NEW if command == "deploy" else OLD) != 0
+    for changed in ("imagetools", " pull", " stop ", " up ", "pg_dump"):
+        assert not server.ran(changed)
+    errors = capsys.readouterr().err
+    assert "gh 2.68 or newer" in errors and "docs/production.md" in errors
+
+
+def test_a_missing_gh_says_what_to_install(dirs, capsys):
+    class NoGh(Server):
+        def __call__(self, command, output=None):
+            if command[0] == "gh":
+                raise deploy["DeployError"]("cannot run gh: No such file or directory")
+            return super().__call__(command, output)
+
+    assert act(dirs, NoGh(), "deploy", NEW) != 0
+    assert "gh 2.68 or newer" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("name", ["openai.env", "mail.env"])
 def test_unfilled_operator_secrets_are_refused(dirs, name):
     (dirs[0] / name).write_text("# nothing yet\n")
@@ -593,7 +645,7 @@ def test_a_stopped_deploy_leaves_the_site_up(dirs, capsys, no_redirect, step, st
     assert act(dirs, server, "deploy", NEW) != 0
     errors = capsys.readouterr().err
     assert f"stopped by {stop.name}" in errors and f"deploy {NEW}" in errors
-    edge = [line for line in server.lines() if line.endswith((" edge",))]
+    edge = [line for line in server.lines() if line.endswith((" edge",)) and " ps " not in line]
     # Either the edge was never stopped, or it was started again.
     assert not edge or "--force-recreate" in edge[-1]
     assert release(dirs[1])["APP_COMMIT"] == OLD
@@ -605,7 +657,10 @@ def test_a_second_signal_does_not_cut_the_way_back(dirs, no_redirect):
     # The second one arrives while the previous app is being put back.
     server.signals = [("no-deps api worker", signal.SIGINT), ("exec -T api python", signal.SIGINT)]
     assert act(dirs, server, "deploy", NEW) != 0
-    assert "--force-recreate" in [line for line in server.lines() if line.endswith(" edge")][-1]
+    assert (
+        "--force-recreate"
+        in [line for line in server.lines() if line.endswith(" edge") and " ps " not in line][-1]
+    )
 
 
 def test_a_stopped_first_install_says_what_to_run(dirs, capsys):
@@ -848,6 +903,14 @@ def test_a_failed_database_move_prints_the_repair(dirs, capsys):
     assert "--no-deps db" in capsys.readouterr().err
 
 
+class Down(Server):
+    """A killed run left the edge stopped."""
+
+    def __init__(self, **options) -> None:
+        super().__init__(**options)
+        self.down = {"edge"}
+
+
 def killed_switch(dirs) -> Path:
     """What a SIGKILL between `stop edge` and `up edge` leaves."""
     installed(dirs)
@@ -860,7 +923,7 @@ def test_a_rerun_opens_the_recorded_release_before_any_check(dirs, monkeypatch):
     marker = killed_switch(dirs)
     # Nothing that needs the network, disk space or the certificate may come first.
     free_space(monkeypatch, 1)
-    server = Server()
+    server = Down()
     assert act(dirs, server, "deploy", NEW) != 0
     assert server.index("--force-recreate --no-deps edge") < server.index("prod_smoke.py --domain")
     assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
@@ -870,7 +933,7 @@ def test_a_rerun_opens_the_recorded_release_before_any_check(dirs, monkeypatch):
 
 def test_a_rerun_then_goes_on_as_usual(dirs):
     killed_switch(dirs)
-    server = Server()
+    server = Down()
     assert act(dirs, server, "deploy", NEW) == 0
     assert server.index("--force-recreate --no-deps edge") < server.index("git fetch")
 
@@ -878,7 +941,7 @@ def test_a_rerun_then_goes_on_as_usual(dirs):
 def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkeypatch):
     marker = killed_switch(dirs)
     free_space(monkeypatch, 1)
-    server = Server(failing="exec -T api python")
+    server = Down(failing="exec -T api python")
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("--force-recreate --no-deps edge") and marker.exists()
 
@@ -886,10 +949,154 @@ def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkey
 def test_a_recovery_that_fails_the_smoke_test_closes_the_edge(dirs, monkeypatch):
     marker = killed_switch(dirs)
     free_space(monkeypatch, 1)
-    server = Server(failing="prod_smoke.py --domain")
+    server = Down(failing="prod_smoke.py --domain")
     assert act(dirs, server, "deploy", NEW) != 0
-    edge = [line for line in server.lines() if line.endswith((" edge", " edge api"))]
+    edge = [
+        line
+        for line in server.lines()
+        if line.endswith((" edge", " edge api")) and " ps " not in line
+    ]
     assert " stop " in edge[-1] and marker.exists()
+
+
+def test_a_stale_marker_does_not_stop_a_running_site(dirs, monkeypatch):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert not server.ran("stop edge") and not server.ran(" up ")
+
+
+def test_an_edge_without_its_app_is_recovered(dirs, monkeypatch):
+    """What prod_certs.py leaves: the edge alone."""
+    marker = killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    server = Server()
+    server.down = {"api"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert server.ran("--force-recreate --no-deps edge") and not marker.exists()
+
+
+def test_a_running_site_behind_a_marker_is_reported(dirs, monkeypatch, capsys):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    assert act(dirs, Server(), "deploy", NEW) != 0
+    assert "not checked since" in capsys.readouterr().err
+
+
+def test_a_database_off_its_pin_is_not_recovered(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(head=OLD)
+    server.database_image = MOVED
+    assert act(dirs, server, "rollback", OLD) != 0
+    assert not server.ran("stop edge") and not server.ran(" up ")
+    assert "Nothing was changed. Repair: sudo env -i" in capsys.readouterr().err
+
+
+def test_the_last_message_tells_of_a_recovery(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(head=OLD)
+    server.changed = {"redis"}
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "Nothing was changed" not in errors
+    assert "The recorded release was started first" in errors
+
+
+def test_the_last_message_tells_of_a_failed_recovery(dirs, monkeypatch, capsys):
+    killed_switch(dirs)
+    free_space(monkeypatch, 1)
+    assert act(dirs, Down(failing="exec -T api python"), "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "The site is offline" in errors and "Run again: sudo" in errors
+
+
+def test_a_signal_cannot_leave_a_failed_release_open(dirs, monkeypatch, capsys):
+    marker = killed_switch(dirs)
+    server = Down(failing="prod_smoke.py --domain")
+    touch = Path.touch
+
+    def interrupted(path, *args, **kwargs):
+        # The second mark is the one before the edge is closed again.
+        if path == marker and server.ran("prod_smoke.py --domain"):
+            os.kill(os.getpid(), signal.SIGINT)
+        return touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", interrupted)
+    assert act(dirs, server, "deploy", NEW) != 0
+    edge = [
+        line
+        for line in server.lines()
+        if line.endswith((" edge", " edge api")) and " ps " not in line
+    ]
+    assert " stop " in edge[-1] and not server.ran("git fetch")
+    assert "stopped by SIGINT" in capsys.readouterr().err
+
+
+def test_an_edge_that_cannot_be_closed_is_left_to_the_operator(dirs, capsys):
+    killed_switch(dirs)
+    server = Down(failing=["prod_smoke.py --domain", "stop edge"])
+    # The first stop, before the app starts, works: its failure comes after the smoke test.
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    # Both failures: the smoke test's and the stop's.
+    assert errors.count("exit 1 at") == 2 and "by hand now: sudo env -i" in errors
+    assert "stop edge" in errors and not server.ran("git fetch")
+
+
+def test_a_lapsed_certificate_has_a_way_out(dirs, capsys):
+    marker = killed_switch(dirs)
+    server = Down(failing=["prod_smoke.py --domain", "-checkend"])
+    assert act(dirs, server, "deploy", NEW) != 0
+    errors = capsys.readouterr().err
+    assert "sudo python3 scripts/prod_certs.py issue --agree-tos" in errors
+    assert f"rm {marker}" not in errors and marker.exists()
+
+
+def docker_stand_in(tmp_path, monkeypatch, script: str) -> None:
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(f"#!/bin/sh\n{script}\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["compose", "--profile", "ops", "pull", "--quiet"],
+        ["compose", "run", "--rm", "--no-deps", "migrate"],
+        ["compose", "exec", "-T", "db", "pg_dump", "-U", "app"],
+        ["compose", "stop", "edge"],
+        ["compose", "run", "--rm", "--no-deps", "release-check"],
+        ["compose", "run", "--rm", "--no-deps", "topic-init"],
+        ["compose", "run", "--rm", "--no-deps", "mailer", "python", "-c", "x"],
+        ["compose", "exec", "-T", "api", "python", "-c", "x"],
+        ["compose", "exec", "-T", "db", "psql", "-c", "x"],
+        ["compose", "--profile", "ops", "run", "--rm", "--no-deps", "certbot", "renew"],
+    ],
+)
+def test_long_commands_end_by_themselves(tmp_path, monkeypatch, words):
+    # Only the step hangs: the daemon answers the clean-up.
+    docker_stand_in(tmp_path, monkeypatch, 'case "$1" in compose) exec sleep 30 ;; esac')
+    for name in deploy["TIME_LIMITS"]:
+        monkeypatch.setitem(deploy["TIME_LIMITS"], name, 1)
+    started = time.monotonic()
+    code, _ = deploy["_run"](["docker", *words])
+    assert code != 0 and time.monotonic() - started < 15
+
+
+def test_a_limited_command_keeps_its_output(tmp_path, monkeypatch):
+    docker_stand_in(tmp_path, monkeypatch, "echo done")
+    target = tmp_path / "out"
+    assert deploy["_run"](["docker", "compose", "stop", "edge"], target) == (0, "")
+    assert target.read_text() == "done\n"
+
+
+def test_the_time_limits_suit_a_large_database():
+    limits = deploy["TIME_LIMITS"]
+    assert limits["pg_dump"] >= 3600 and limits["migrate"] >= 3600
+    assert limits["pull"] >= 1800 and limits["stop"] >= 300
 
 
 def test_the_marker_lasts_while_the_edge_is_stopped_on_purpose(dirs):
@@ -1061,3 +1268,261 @@ def test_the_smoke_verifies_the_certificate_for_the_domain(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("service", ["mailer", "worker", "redis"])
+@pytest.mark.parametrize("state", ["restarting", "crashing"])
+def test_a_service_that_keeps_restarting_is_not_a_success(dirs, capsys, service, state):
+    installed(dirs)
+    server = Server()
+    getattr(server, state).add(service)
+    assert act(dirs, server, "deploy", NEW) != 0
+    printed = capsys.readouterr()
+    assert f"{service} keeps restarting" in printed.err and "DONE" not in printed.out.split()[-3:]
+    # The way back ran, and says that it is no better.
+    assert "previous app is running again" in printed.err and server.ran("sleep ")
+    assert dict(deploy["_read_env"](dirs[1] / "release.env"))["APP_COMMIT"] == OLD
+
+
+def test_a_healthy_deploy_looks_twice(dirs):
+    server = Server()
+    assert act(dirs, server, "deploy", NEW) == 0
+    looks = [i for i, line in enumerate(server.lines()) if ".State.Status" in line]
+    wait = server.index("sleep ")
+    assert looks[0] < wait < looks[-1]
+    assert server.index("prod_smoke.py --domain") < looks[0]
+
+
+@pytest.mark.parametrize("command", [("deploy", NEW), ("rollback", FLOOR)])
+def test_mail_settings_the_mailer_refuses_stop_the_run(dirs, capsys, command):
+    installed(dirs)
+    server = Server(head=command[1], failing="mailer python -c")
+    assert act(dirs, server, *command) != 0
+    assert "the mailer would not start" in capsys.readouterr().err
+    assert not server.ran("stop edge") and not server.ran("pg_dump")
+
+
+@pytest.mark.parametrize(
+    ("sender", "accepted"),
+    [("no-reply@example.com", True), ("a@example.test", False), ("a@host.local", False)],
+)
+def test_the_mail_probe_is_the_mailers_own_check(sender, accepted):
+    env = {
+        "DATABASE_URL": "postgresql+asyncpg://app:local-fake@db:5432/app",
+        "SMTP_HOST": "smtp.example.com",
+        "SMTP_FROM": sender,
+        "SMTP_PASSWORD": "local-fake-secret",
+        "SMTP_USERNAME": "user",
+        "PATH": os.environ["PATH"],
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", deploy["MAIL_PROBE"]],
+        env=env,
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert (done.returncode == 0) == accepted, done.stderr
+    assert "local-fake" not in done.stdout + done.stderr
+    assert accepted or "smtp_from" in done.stderr
+
+
+def test_the_marker_is_written_before_the_edge_stops(dirs):
+    """A kill between the two must not leave a stopped edge unmarked."""
+    marker = dirs[1] / "edge.stopped"
+    seen = []
+
+    class Looking(Server):
+        def run(self, command, output=None):
+            if "stop edge" in " ".join(command):
+                seen.append(marker.exists())
+            return super().run(command, output)
+
+    assert act(dirs, Looking(), "deploy", NEW) == 0
+    failing = Looking(failing=["prod_smoke.py --domain"])
+    assert act(dirs, failing, "deploy", NEW) != 0
+    # Before the app starts, on the way back, and on a first install taken offline.
+    assert len(seen) >= 3 and all(seen)
+
+
+def test_an_empty_dump_is_refused(dirs, capsys):
+    installed(dirs)
+    before = backups(dirs[1])
+
+    class Empty(Server):
+        def run(self, command, output=None):
+            result = super().run(command, output)
+            if output and "pg_dump" in command:
+                output.write_bytes(b"")
+            return result
+
+    server = Empty()
+    assert act(dirs, server, "deploy", NEW) != 0
+    assert "the backup is empty" in capsys.readouterr().err
+    assert not server.ran("stop edge") and not server.ran("no-deps migrate")
+    assert backups(dirs[1]) == before
+
+
+@pytest.mark.parametrize("command", [("deploy", NEW), ("rollback", FLOOR)])
+def test_a_one_off_container_is_not_the_service(dirs, command):
+    """A `compose run` left by an operator must not undo a good release."""
+    installed(dirs)
+    server = Server(head=command[1])
+    server.oneoffs = {"api", "mailer", "db"}
+    assert act(dirs, server, *command) == 0
+    assert not server.ran("run-api sha256") and release(dirs[1])["APP_COMMIT"] == command[1]
+
+
+def test_a_dump_gets_more_time_than_other_commands_in_a_container():
+
+    def limit(*words):
+        return int(deploy["_limited"](["docker", "compose", *words])[4])
+
+    assert limit("exec", "-T", "db", "pg_dump") >= 3600
+    assert limit("exec", "-T", "db", "bash", "-c", "count") >= 7200
+    assert limit("exec", "-T", "api", "python", "-c", "probe") <= 900
+
+
+def test_a_restic_step_has_a_limit_that_fits_a_first_upload():
+    command = ["docker", "compose", "--profile", "ops", "run", "--rm", "-T", "restic"]
+    for words in (["backup", "/backups"], ["restore", "latest"], ["forget", "--prune"]):
+        limited = deploy["_limited"]([*command, *words])
+        assert 6 * 3600 <= int(limited[4]) <= 24 * 3600
+
+
+def test_a_one_off_that_vanishes_while_looked_at_is_no_fault(dirs):
+    """`compose run --rm` removes its container at any moment."""
+
+    class Vanishing(Server):
+        def __call__(self, command, output=None):
+            code, text = super().__call__(command, output)
+            if command[:2] == ["docker", "inspect"] and any(c.startswith("run-") for c in command):
+                return 1, ""
+            return code, text
+
+    installed(dirs)
+    server = Vanishing(head=NEW)
+    server.oneoffs = {"api", "mailer"}
+    assert act(dirs, server, "deploy", NEW) == 0
+
+
+def test_a_run_container_goes_when_its_time_is_up(tmp_path, monkeypatch):
+    """Ending the `compose run` client leaves its container running: a migration could
+    still commit, and a stuck restic keeps its lock on the repository."""
+    log = tmp_path / "docker.log"
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(
+        f'#!/bin/sh\necho "$@" >>{log}\n'
+        'case "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac\n'
+    )
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    monkeypatch.setitem(deploy["TIME_LIMITS"], "restic", 1)
+    code, _ = deploy["_run"](["docker", "compose", "run", "--rm", "restic", "snapshots"])
+    assert code == 124
+    started, asked, stopped, removed = log.read_text().splitlines()
+    mark = started.split("--label ")[1].split()[0]
+    assert started.startswith("compose run --label fastapi.limit=")
+    assert asked == f"ps --all --quiet --filter label={mark}"
+    # Stopped first: restic then removes its lock.
+    assert stopped == "stop --time 20 left-over"
+    assert removed == "rm --force left-over"
+
+
+def stuck_run(tmp_path, monkeypatch) -> Path:
+    """A docker whose `compose run` never ends. Returns the log of what it was asked."""
+    log = tmp_path / "docker.log"
+    docker_stand_in(
+        tmp_path,
+        monkeypatch,
+        f'echo "$@" >>{log}\ncase "$1" in compose) exec sleep 30 ;; ps) echo left-over ;; esac',
+    )
+    return log
+
+
+def awaited(log: Path, text: str) -> None:
+    until = time.monotonic() + 10
+    while not (log.exists() and text in log.read_text()):
+        assert time.monotonic() < until, f"no {text!r} in the log"
+        time.sleep(0.05)
+
+
+def test_a_stop_signal_removes_the_run_container(tmp_path, monkeypatch):
+    """A unit's stop signals every process of the unit, this one included."""
+    log = stuck_run(tmp_path, monkeypatch)
+    command = deploy["_limited"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    limiter = subprocess.Popen(command, start_new_session=True)
+    awaited(log, "compose run")
+    # Twice: systemd signals the whole unit, and the script passes its own stop on.
+    limiter.terminate()
+    limiter.terminate()
+    assert limiter.wait(20) == 143
+    assert "stop --time 20 left-over" in log.read_text()
+    assert "rm --force left-over" in log.read_text()
+
+
+def test_a_script_that_is_stopped_takes_its_run_container_along(tmp_path, monkeypatch):
+    """A stop sent to the script alone: the limiter is in a session of its own."""
+    log = stuck_run(tmp_path, monkeypatch)
+
+    def stopped(number, frame):
+        sys.exit("stopped")
+
+    before = signal.signal(signal.SIGALRM, stopped)
+    try:
+        signal.alarm(2)
+        with pytest.raises(SystemExit):
+            deploy["_run"](["docker", "compose", "run", "--rm", "restic", "backup"])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert "rm --force left-over" in log.read_text()
+
+
+GONE = "Error response from daemon: No such container: 0a1b2c\n"
+
+
+class Listing(Server):
+    """`compose ps --all` itself fails when a one-off goes while it lists."""
+
+    def __init__(self, fails: int, message: str = GONE, **options) -> None:
+        super().__init__(**options)
+        self.fails, self.message, self.failed = fails, message, 0
+
+    def __call__(self, command, output=None):
+        listing = command[:2] == ["docker", "compose"] and "ps" in command and "--all" in command
+        if listing and self.failed < self.fails:
+            self.failed += 1
+            self.commands.append(command)
+            return 1, self.message
+        return super().__call__(command, output)
+
+
+def test_a_listing_that_lost_a_one_off_is_asked_again(dirs):
+    installed(dirs)
+    server = Listing(fails=2, head=NEW)
+    assert act(dirs, server, "deploy", NEW) == 0
+    assert server.failed == 2
+    assert release(dirs[1])["APP_COMMIT"] == NEW
+
+
+def test_a_listing_is_not_asked_for_ever(dirs):
+    installed(dirs)
+    server = Listing(fails=10**6, head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_any_other_listing_error_fails_at_once(dirs):
+    installed(dirs)
+    server = Listing(fails=1, message="Cannot connect to the Docker daemon\n", head=NEW)
+    assert act(dirs, server, "deploy", NEW) != 0
+
+
+def test_a_failed_listing_says_why(tmp_path, monkeypatch, capfd):
+    """The reason is on stderr: it decides whether to ask again."""
+    docker_stand_in(tmp_path, monkeypatch, "echo No such container: x >&2; exit 1")
+    command = ["docker", "compose", "ps", "--all", "--format", "{{.ID}}", "api"]
+    code, text = deploy["_run"](command)
+    assert code == 1 and "No such container" in text
+    assert "No such container" in capfd.readouterr().err

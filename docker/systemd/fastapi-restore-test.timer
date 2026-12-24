@@ -1,0 +1,9 @@
+[Unit]
+Description=Prove that the latest backup restores
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

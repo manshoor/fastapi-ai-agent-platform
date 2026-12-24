@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the database off the server
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_backup.py run
+# The script ends itself an hour sooner and then cleans up.
+TimeoutStartSec=13h

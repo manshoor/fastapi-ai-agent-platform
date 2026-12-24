@@ -317,14 +317,41 @@ def test_issue_can_replace_a_certificate_that_is_not_due(tmp_path):
     assert "--force-renewal" in commands[1] and "--keep-until-expiring" not in commands[1]
 
 
-@pytest.mark.parametrize("action", [("check",), ("issue",)])
-def test_certificates_do_not_start_an_edge_a_deploy_left_stopped(tmp_path, capsys, action):
-    """That would open an app that was not checked."""
+APP_STOP = ["stop", "api", "worker", "dispatcher", "mailer"]
+
+
+@pytest.mark.parametrize("action", ["check", "issue"])
+def test_certificates_open_a_stopped_edge_only_without_the_app(tmp_path, capsys, action):
+    """The app behind it was not checked. The edge alone answers the challenge."""
     _, state = initialize(tmp_path)
     (state / "edge.stopped").touch()
-    code, commands = run(tmp_path, *action, "--agree-tos")
-    assert code != 0 and not commands
-    assert "edge.stopped" in capsys.readouterr().err
+    # `exec edge true` fails: the edge is not running.
+    code, commands = run(tmp_path, action, "--agree-tos", failing="true")
+    assert code == 0
+    assert commands[1][-5:] == APP_STOP and "up" in commands[2]
+    assert (state / "edge.stopped").exists()
+    assert "kept stopped" in capsys.readouterr().out
+
+
+def test_certificates_leave_the_app_of_a_running_edge_alone(tmp_path):
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+    code, commands = run(tmp_path, "issue", "--agree-tos")
+    assert code == 0 and not any("stop" in command for command in commands)
+
+
+def test_certificates_do_not_open_the_edge_if_the_app_cannot_be_stopped(tmp_path):
+    _, state = initialize(tmp_path)
+    (state / "edge.stopped").touch()
+
+    class Stuck(Recorder):
+        def __call__(self, command):
+            return super().__call__(command) or int("stop" in command)
+
+    recorder = Stuck("true")
+    arguments = ["--config-dir", str(tmp_path / "config"), "issue", "--agree-tos"]
+    assert certs["main"](arguments, recorder) != 0
+    assert not starts(recorder.commands)
 
 
 def test_the_certificate_edge_start_has_a_limit(tmp_path):
@@ -406,3 +433,30 @@ def test_an_install_whose_step_fails_keeps_the_old_one(tmp_path, tool):
     before = files(target)
     assert install(lineage, target, shim) != 0
     assert files(target) == before
+
+
+def test_a_certificate_command_ends_by_itself(tmp_path, monkeypatch):
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text('#!/bin/sh\ncase "$1" in compose) exec sleep 30 ;; esac\n')
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}:{os.environ['PATH']}")
+    for name in certs["deploy"]["TIME_LIMITS"]:
+        monkeypatch.setitem(certs["deploy"]["TIME_LIMITS"], name, 1)
+    for words in (["run", "certbot", "renew"], ["exec", "-T", "edge", "nginx", "-t"]):
+        assert certs["_run"](["docker", "compose", *words]) != 0
+
+
+@pytest.mark.parametrize("tool", ["cat", "openssl", "mv"])
+def test_a_killed_install_keeps_the_old_one_and_can_be_repeated(tmp_path, tool):
+    lineage, target = installed_and_new(tmp_path)
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    # Kills the script itself, so that no trap of it runs.
+    (shim / tool).write_text("#!/bin/sh\nkill -9 $PPID\n")
+    (shim / tool).chmod(0o755)
+    before = (target / "edge.pem").read_bytes()
+    assert install(lineage, target, shim) != 0
+    assert (target / "edge.pem").read_bytes() == before
+    assert install(lineage, target) == 0
+    assert list(files(target)) == [target / "edge.pem"]

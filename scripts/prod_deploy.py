@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -62,11 +63,23 @@ FLOOR_LINE = re.compile(r'^FIRST_RELEASE = "([0-9a-f]{40}|)"$', re.MULTILINE)
 # What the services of a release need from its commit, to be started again later.
 RELEASE_FILES = ("compose.prod.yaml", "docker/edge/nginx.prod.conf", "docker/edge/install-cert.sh")
 RELEASE_FILES += ("scripts/prod_smoke.py",)
+# Without these a release cannot be started again. The rest is absent from older releases.
+SERVING_FILES = RELEASE_FILES
+# The timers run these from <state>/current, whatever is checked out.
+RELEASE_FILES += ("compose.restore-test.yaml", "scripts/init_prod_env.py", "scripts/prod_certs.py")
+RELEASE_FILES += ("scripts/prod_deploy.py", "scripts/prod_backup.py", "scripts/prod_status.py")
+RELEASE_FILES += ("scripts/prod_restore_test.py", "scripts/prod_restore.sql")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ADDRESS = re.compile(r'[^@\s<>,;"]+@[^@\s<>,;"]+\.[^@\s<>,;".]+')
 # compose.prod.yaml needs `start_interval` (Engine 25) and raw env files (Compose 2.30).
 MIN_ENGINE = (25, 0)
 MIN_COMPOSE = (2, 30)
+# The first `gh attestation verify` with `--source-ref` and `--source-digest`.
+MIN_GH = (2, 68)
+GH_NEEDED = (
+    "gh 2.68 or newer is needed: install it from GitHub's apt repository, not Ubuntu's "
+    "(docs/production.md)"
+)
 MIN_FREE_BYTES = 5 * 1024**3
 KEPT_BACKUPS = 5
 # Ctrl-C, `kill` and a dropped SSH session.
@@ -82,8 +95,85 @@ DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
 # Seconds. A wait left over from a killed run must end, or it holds the lock for ever.
 WAIT_SECONDS = 600
+# `compose ps --all` fails with this when a `compose run` container goes while it lists.
+VANISHED = "No such container"
+LIST_TRIES = 5
 # In the state folder while the edge is stopped on purpose. prod_certs.py reads the name.
 EDGE_STOPPED = "edge.stopped"
+# Between two looks at the containers: long enough for a service that cannot start to show it.
+SETTLE_SECONDS = 30
+# Seconds, by the word that names the step. Kept by a process of its own, so that a
+# command left over from a killed run still ends and frees the lock.
+# The first word found wins: a dump and a restore's load are `exec` too. 0 is no limit: a
+# limit ends only the client of `exec`, and the load would go on and commit behind the FAIL.
+# restic: a large first upload, and yet a run by hand cannot hang for ever.
+TIME_LIMITS = {"load": 0, "flock": 0, "restic": 43200}
+TIME_LIMITS |= {"pull": 1800, "migrate": 3600, "pg_dump": 3600, "bash": 7200, "stop": 600}
+TIME_LIMITS |= {"release-check": 600, "topic-init": 600, "certbot": 900}
+TIME_LIMITS |= {"python": 600, "exec": 600}
+# A timer's script sets it: no step or lock wait of that run may end later.
+_UNTIL: list[float] = []
+# What a step gets once that moment has passed: enough to fail on its own.
+MIN_STEP_SECONDS = 60
+# At the limit, or at a stop, the client is ended, then killed; a `compose run` container
+# is then stopped and removed. All of it fits in the 90 seconds systemd gives a stop.
+LIMITER = """
+import signal, subprocess, sys, uuid
+
+
+class Stopped(BaseException):
+    pass
+
+
+def ignore():
+    for each in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(each, signal.SIG_IGN)
+
+
+def stop(number, frame):
+    # At once: the unit and the script both send one, and the second must not end this.
+    ignore()
+    raise Stopped
+
+
+command = sys.argv[2:]
+mark = ""
+if "run" in command:
+    mark = "fastapi.limit=" + uuid.uuid4().hex
+    at = command.index("run") + 1
+    command[at:at] = ["--label", mark]
+# Only a `run` leaves something behind. An `exec` keeps the default: it just ends.
+if mark:
+    for each in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(each, stop)
+child = subprocess.Popen(command)
+try:
+    sys.exit(child.wait(int(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    print(f"no end after {sys.argv[1]} seconds: stopping it", file=sys.stderr)
+    code = 124
+except Stopped:
+    code = 143
+ignore()
+child.terminate()
+try:
+    child.wait(10)
+except subprocess.TimeoutExpired:
+    child.kill()
+# The client's end does not end its container.
+if mark:
+    ask = [command[0], "ps", "--all", "--quiet", "--filter", "label=" + mark]
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    try:
+        found = subprocess.run(ask, capture_output=True, text=True, timeout=15)
+        if left := found.stdout.split():
+            # Stopped first: restic then removes its lock on the repository.
+            subprocess.run([command[0], "stop", "--time", "20", *left], timeout=40, **quiet)
+            subprocess.run([command[0], "rm", "--force", *left], timeout=15, **quiet)
+    except subprocess.TimeoutExpired:
+        print("Docker does not answer: its container may still run", file=sys.stderr)
+sys.exit(code)
+"""
 
 # (command, file for its stdout) -> (exit code, stdout)
 _Runner = Callable[..., tuple[int, str]]
@@ -131,25 +221,78 @@ def _docker_environment() -> dict[str, str]:
     return {name: os.environ[name] for name in DOCKER_ENVIRONMENT if name in os.environ}
 
 
-def _run(command: list[str], output: Path | None = None) -> tuple[int, str]:
+def _left(seconds: float) -> float:
+    """The seconds, cut to what the run has left."""
+    return min(seconds, max(_UNTIL[0] - time.monotonic(), 0)) if _UNTIL else seconds
+
+
+def _limited(command: list[str]) -> list[str]:
+    """The command under its time limit, if its step has one."""
+    if command[:2] != ["docker", "compose"]:
+        return command
+    for word, seconds in TIME_LIMITS.items():
+        if word not in command:
+            continue
+        if _UNTIL:
+            seconds = max(int(_left(seconds or float("inf"))), MIN_STEP_SECONDS)
+        if not seconds:
+            return command
+        return [sys.executable, "-I", "-c", LIMITER, str(seconds), *command]
+    return command
+
+
+def _wait(command: list[str], **options) -> tuple[int, str | bytes | None]:
+    """subprocess.run, except that an exception asks a limiter to end instead of killing
+    it: it then takes its container along."""
+    if command[0] != sys.executable:
+        done = subprocess.run(command, **options)
+        return done.returncode, done.stdout
+    with subprocess.Popen(command, **options) as child:
+        try:
+            out = child.communicate()[0]
+        except BaseException:
+            child.terminate()
+            child.wait()
+            raise
+    return child.returncode, out
+
+
+def _run(
+    command: list[str],
+    output: Path | None = None,
+    stdin: Path | None = None,
+    quiet: bool = False,
+) -> tuple[int, str]:
     """stderr goes to the terminal; stdout is returned, or written to a private file."""
     # git and gh keep the caller's environment: a fetch may need its SSH agent.
     # Own session, so that Ctrl-C or a hang-up cannot kill a step half-way. Not git and gh:
     # they may ask for a passphrase, and nothing has changed yet when they run.
     options = {"cwd": ROOT, "stdin": subprocess.DEVNULL}
+    if quiet:
+        options["stderr"] = subprocess.DEVNULL
     if command[0] in ("docker", sys.executable):
         options["start_new_session"] = True
     if command[0] == "docker":
         # A command that outlives a killed script keeps the lock until it ends.
         options |= {"env": _docker_environment(), "pass_fds": tuple(_HELD)}
+        command = _limited(command)
     try:
+        if "ps" in command and "--all" in command:
+            # A listing: its caller needs the reason it failed.
+            done = subprocess.run(command, capture_output=True, text=True, **options)
+            with suppress(OSError):
+                sys.stderr.write(done.stderr)
+            return done.returncode, done.stderr if done.returncode else done.stdout
+        if stdin is not None:
+            with open(stdin, "rb") as source:
+                code, out = _wait(command, stdout=subprocess.PIPE, **options | {"stdin": source})
+            return code, out.decode()
         if output is None:
-            done = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
-            return done.returncode, done.stdout
+            return _wait(command, stdout=subprocess.PIPE, text=True, **options)
         handle = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
         with os.fdopen(handle, "wb") as file:
-            done = subprocess.run(command, stdout=file, **options)
-        return done.returncode, ""
+            code, _ = _wait(command, stdout=file, **options)
+        return code, ""
     except OSError as error:
         raise DeployError(f"cannot run {command[0]}: {error.strerror}") from None
 
@@ -192,6 +335,23 @@ def _write_release(path: Path, release: _Release) -> None:
     scratch.replace(path)
 
 
+# The mailer's own settings class, so that it cannot accept less than the mailer does. Only
+# the names of bad settings are printed: a value may be a password.
+MAIL_PROBE = """\
+import sys
+from pydantic import ValidationError
+from app.mail.config import MailSettings
+
+try:
+    MailSettings()
+except ValidationError as error:
+    for found in error.errors():
+        name = ".".join(str(part) for part in found["loc"]) or found["msg"]
+        print(f"mail.env: the mailer refuses {name}", file=sys.stderr)
+    sys.exit(1)
+"""
+
+
 class _Stop:
     """A stop signal becomes a failed step, so that the usual way back runs."""
 
@@ -199,6 +359,7 @@ class _Stop:
         self.log = state / "deploy.log"
         self.pending = ""
         self.stopped = ""
+        self.holding = False
 
     def __call__(self, number: int, frame: object) -> None:
         self.pending = signal.Signals(number).name
@@ -216,8 +377,17 @@ class _Stop:
             signal.signal(number, signal.SIG_IGN)
         self.stopped, self.pending = self.stopped or self.pending, ""
 
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        """A stop waits until a step that must not be skipped is done."""
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+
     def check(self) -> None:
-        if self.pending:
+        if self.pending and not self.holding:
             self.ignore()
             raise DeployError(f"stopped by {self.stopped}")
 
@@ -247,14 +417,17 @@ class _Deployer:
             raise DeployError("prod.env not found: run scripts/init_prod_env.py first") from None
         self.stop = _Stop(self.state)
         self.switching = False
+        # What a rerun did to a stopped edge before its own work, for the last message.
+        self.recovery = ""
         self.current = self.state / "release.env"
         self.candidate = self.state / "release.next.env"
 
     # Commands
 
-    def _ok(self, command: list[str], output: Path | None = None) -> str:
+    def _ok(self, command: list[str], output: Path | None = None, stdin: Path | None = None) -> str:
         self.stop.check()
-        code, text = self.run(command, output)
+        extra = () if stdin is None else (stdin,)
+        code, text = self.run(command, output, *extra)
         if code:
             self.stop.check()
             # Compose commands carry long paths: name the last few words.
@@ -277,14 +450,43 @@ class _Deployer:
         return self._ok(self._command(release, *arguments))
 
     def _containers(self, release: Path, service: str) -> list[str]:
-        return self._compose(release, "ps", "--all", "--quiet", service).split()
+        """The service's own containers: not those of `compose run`."""
+        # Told apart by name, as in prod_status.py: a one-off can be gone before a second
+        # question about it.
+        listed = ["ps", "--all", "--format", "{{.ID}} {{.Name}}", service]
+        found = [line.split() for line in self._listing(release, listed).splitlines()]
+        return [ident for ident, name in found if f"-{service}-run-" not in name]
+
+    def _listing(self, release: Path, arguments: list[str]) -> str:
+        """Asked again only for a container that vanished: any other error is a failure."""
+        command = self._command(release, *arguments)
+        for tried in range(1, LIST_TRIES + 1):
+            self.stop.check()
+            code, text = self.run(command, None)
+            if not code:
+                return text
+            if VANISHED not in text or tried == LIST_TRIES:
+                break
+        self.stop.check()
+        raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0
 
     # Checks
 
+    def _check_gh(self) -> None:
+        """Images are verified with it, so an old one must fail before any step."""
+        try:
+            text = self._ok(["gh", "--version"])
+        except DeployError as error:
+            raise DeployError(f"{error}. {GH_NEEDED}") from None
+        found = re.match(r"gh version (\d+)\.(\d+)", text)
+        if not found or (int(found[1]), int(found[2])) < MIN_GH:
+            raise DeployError(GH_NEEDED)
+
     def _check_host(self) -> None:
+        self._check_gh()
         for name, command, minimum in (
             ("Docker Engine", ["docker", "version", "--format", "{{.Server.Version}}"], MIN_ENGINE),
             ("Docker Compose", ["docker", "compose", "version", "--short"], MIN_COMPOSE),
@@ -344,17 +546,18 @@ class _Deployer:
     def _check_certificate(self) -> None:
         """The smoke test at the end needs a real certificate: find out before changing."""
         certificate = str(self.state / "tls" / "edge.pem")
+        issue = "sudo python3 scripts/prod_certs.py issue --agree-tos"
         command = ["openssl", "x509", "-noout", "-in", certificate]
         # The issuer first: the one-day placeholder would also fail the expiry check.
         if "placeholder" in self._ok([*command, "-issuer"]):
-            raise DeployError("no certificate yet: run scripts/prod_certs.py issue first")
+            raise DeployError(f"no certificate yet: run {issue}")
         if self._code([*command, "-checkend", "86400"]):
-            raise DeployError("the certificate ends within a day: run scripts/prod_certs.py issue")
+            raise DeployError(f"the certificate ends within a day: run {issue}")
         # Browsers, and the smoke test, refuse a staging or test certificate.
         if self._code(["openssl", "verify", "-untrusted", certificate, certificate]):
             raise DeployError(
                 "this server does not trust the certificate (a staging one?): "
-                "run scripts/prod_certs.py issue --agree-tos --replace"
+                f"run {issue} --replace"
             )
 
     def _check_commit(self, commit: str) -> None:
@@ -403,6 +606,16 @@ class _Deployer:
         _write_release(self.candidate, release)
         self._compose(self.candidate, "--profile", "ops", "pull", "--quiet")
         self._compose(self.candidate, "run", "--rm", "--no-deps", "release-check")
+        probe = ["run", "--rm", "--no-deps", "mailer", "python", "-c", MAIL_PROBE]
+        try:
+            self._compose(self.candidate, *probe)
+        except DeployError:
+            # A stop stays a stop.
+            if self.stop.stopped:
+                raise
+            raise DeployError(
+                "the mailer would not start with mail.env: nothing is changed"
+            ) from None
 
     # Changes
 
@@ -466,6 +679,23 @@ class _Deployer:
             ):
                 raise DeployError(f"{service} does not run the verified image")
 
+    def _states(self, release: Path) -> dict[str, list[str]]:
+        inspect = ["docker", "inspect", "--format", "{{.State.Status}} {{.RestartCount}}"]
+        return {
+            f"{service} {container}": self._ok([*inspect, container]).split()
+            for service in ("edge", *APP_SERVICES, *STORES)
+            for container in self._containers(release, service)
+        }
+
+    def _check_stable(self, release: Path) -> None:
+        """`up --wait` is content with a service that starts, dies and starts again."""
+        before = self._states(release)
+        self._ok(["sleep", str(SETTLE_SECONDS)])
+        for name, state in self._states(release).items():
+            if state[0] != "running" or state != before.get(name):
+                service = name.split()[0]
+                raise DeployError(f"{service} keeps restarting: read `docker logs` of it")
+
     @property
     def marker(self) -> Path:
         return self.state / EDGE_STOPPED
@@ -499,7 +729,10 @@ class _Deployer:
         """This release's Compose and edge files, kept in the state folder."""
         folder = self.state / "releases" / commit
         for name in RELEASE_FILES:
-            content = self._ok(["git", "show", f"{commit}:{name}"])
+            show = ["git", "show", f"{commit}:{name}"]
+            if name not in SERVING_FILES and self._code(["git", "cat-file", "-e", show[2]]):
+                continue
+            content = self._ok(show)
             target = folder / name
             target.parent.mkdir(parents=True, exist_ok=True)
             # Renamed into place: a cut write never looks like a saved file.
@@ -518,6 +751,7 @@ class _Deployer:
         self.switching = True
         try:
             self._serve(self.candidate)
+            self._check_stable(self.candidate)
         except DeployError as error:
             self.stop.ignore()
             if not self.current.exists():
@@ -530,12 +764,31 @@ class _Deployer:
                 self.stack = candidate
                 outcome = self._take_offline()
                 raise DeployError(f"{error}. Going back failed too ({again}): {outcome}") from None
+            try:
+                self._check_stable(self.current)
+            except DeployError as again:
+                # The site answers: taking it offline would help nobody.
+                raise DeployError(
+                    f"{error}. The previous app is running again, but {again}"
+                ) from None
             raise DeployError(f"{error}. The previous app is running again") from None
         self.candidate.replace(self.current)
+        self._point_current(self.stack.parent)
+
+    def _point_current(self, release: Path) -> None:
+        """<state>/current: the saved files of what runs, renamed into place.
+
+        A release older than the timers keeps the link on the newer scripts."""
+        if not (release / "scripts" / "prod_status.py").exists():
+            return
+        scratch = self.state / "current.tmp"
+        scratch.unlink(missing_ok=True)
+        scratch.symlink_to(release.relative_to(self.state))
+        scratch.replace(self.state / "current")
 
     def _by_hand(self, release: Path, *arguments: str) -> str:
         """A command for the operator's shell, which must not add its own variables."""
-        clean = ["env", "-i", *(f"{k}={v}" for k, v in _docker_environment().items())]
+        clean = ["sudo", "env", "-i", *(f"{k}={v}" for k, v in _docker_environment().items())]
         return shlex.join([*clean, *self._command(release, *arguments)])
 
     def _database_repair(self, running: _Release) -> str:
@@ -546,38 +799,78 @@ class _Deployer:
         self.stack = stack
         return command
 
-    def _check_database(self, running: _Release, *also: str) -> None:
-        """A database off its pin fails every later check, on the way back too: find it now."""
+    def _off_pin(self, running: _Release, *also: str) -> str:
+        """The image of a database that is neither on its pin nor on one of `also`."""
         inspect = ["docker", "inspect", "--format", "{{.Config.Image}}"]
         for container in self._containers(self.current, "db"):
             image = self._ok([*inspect, container]).strip()
             if image not in (running.postgres.image, *also):
-                raise DeployError(
-                    f"the database runs {image}, not the recorded {running.postgres.image}. "
-                    f"Nothing was changed. Repair: {self._database_repair(running)}"
-                )
+                return image
+        return ""
+
+    def _unchanged(self) -> str:
+        return self.recovery or "Nothing was changed"
+
+    def _check_database(self, running: _Release, *also: str) -> None:
+        """A database off its pin fails every later check, on the way back too: find it now."""
+        if image := self._off_pin(running, *also):
+            raise DeployError(
+                f"the database runs {image}, not the recorded {running.postgres.image}. "
+                f"{self._unchanged()}. Repair: {self._database_repair(running)}"
+            )
 
     def _recover(self) -> None:
         """A killed run left the edge stopped: serve the recorded release before anything
-        that needs GitHub, the registry, disk space or the certificate check."""
+        that needs GitHub, the registry, disk space or the certificate check.
+
+        A running site (edge and app) is left alone, whatever the marker says, and so is a
+        database off its pin: the checks that follow report it with nothing stopped.
+        """
         running = _read_release(self.current)
         if not self.marker.exists() or not running:
             return
-        _say("The edge was left stopped: starting the recorded release first.", sys.stdout)
         candidate = self.stack
         try:
             self.stack = self._files_of(running.app.commit)
-            self._serve(self.current)
-        except DeployError as error:
-            # It may have opened the edge before failing: never leave that open.
-            if self.stop.pending:
-                self.stop.ignore()
-            self._stop(self.current, "edge")
-            _say(f"The recorded release could not be served: {error}", sys.stderr)
-            if self.stop.stopped:
-                raise
+            up = ["ps", "--status", "running", "--quiet"]
+            if all(self._compose(self.current, *up, name).strip() for name in ("edge", "api")):
+                _say(
+                    "The site is running, but was stopped on purpose earlier: leaving it "
+                    "open. The running release was not checked since.",
+                    sys.stderr,
+                )
+                return
+            if self._off_pin(running):
+                return
+            _say("The edge was left stopped: starting the recorded release first.", sys.stdout)
+            self._open_recorded()
         finally:
             self.stack = candidate
+
+    def _open_recorded(self) -> None:
+        try:
+            self._serve(self.current)
+        except DeployError as error:
+            # It may have opened the edge before failing. No signal may skip the closing.
+            with self.stop.held():
+                self._close_after(error)
+            self.recovery = "The site is offline: the recorded release could not be served"
+            _say(f"The recorded release could not be served: {error}", sys.stderr)
+            self.stop.check()
+            if self.stop.stopped:
+                raise
+        else:
+            self.recovery = "The recorded release was started first; nothing else was changed"
+
+    def _close_after(self, error: DeployError) -> None:
+        try:
+            self._stop(self.current, "edge")
+        except DeployError as second:
+            stop = self._by_hand(self.current, "stop", "edge")
+            raise DeployError(
+                f"the recorded release could not be served ({error}), and the edge could "
+                f"not be stopped ({second}): stop the site by hand now: {stop}"
+            ) from None
 
     def deploy(self, commit: str, options: argparse.Namespace) -> None:
         self._recover()
@@ -615,7 +908,7 @@ class _Deployer:
         if not options.recreate_stores and (changed := self._would_recreate(self.candidate)):
             raise DeployError(
                 f"this release would recreate {', '.join(changed)}, which restarts them. "
-                "Nothing was changed. Run again with --recreate-stores"
+                f"{self._unchanged()}. Run again with --recreate-stores"
             )
         try:
             self._up(self.candidate, "--no-deps", "db")
@@ -707,9 +1000,13 @@ def main(
                 deployer.rollback(args.commit)
     except (DeployError, OSError) as error:
         _say(f"FAIL: {error}", sys.stderr)
-        if deployer and deployer.stop.stopped and not deployer.switching:
+        recovery = deployer.recovery if deployer and not deployer.switching else ""
+        if recovery:
+            _say(f"{recovery}.", sys.stderr)
+        elif deployer and deployer.stop.stopped and not deployer.switching:
             _say("The running app was not changed.", sys.stderr)
-        if deployer and (deployer.stop.stopped or "offline" in str(error)):
+        offline = "offline" in str(error) + recovery or "by hand now" in str(error)
+        if deployer and (deployer.stop.stopped or offline):
             again = f"sudo python3 scripts/prod_deploy.py {shlex.join(argv)}"
             _say(f"Run again: {again}", sys.stderr)
         return 1

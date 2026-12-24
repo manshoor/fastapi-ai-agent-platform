@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the server and mail the operator
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/fastapi/current/scripts/prod_status.py
+TimeoutStartSec=10min

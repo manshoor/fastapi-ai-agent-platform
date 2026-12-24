@@ -1,0 +1,53 @@
+# The weekly restore test: a throwaway database in its own project, run by
+# scripts/prod_restore_test.py. It shares no network and no volume with the live stack,
+# and `down -v` removes all of it.
+name: fastapi-restore-test
+
+x-hardening: &hardening
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+
+services:
+  # The same image and settings file as in compose.prod.yaml.
+  restic:
+    <<: *hardening
+    profiles: [ops]
+    image: restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a
+    env_file:
+      - path: ${PROD_CONFIG_DIR:-/etc/fastapi}/restic.env
+        format: raw
+        required: false
+    volumes:
+      - type: bind
+        source: ${PROD_STATE_DIR:-/var/lib/fastapi}/restore-test
+        target: /restore
+        bind: {create_host_path: false}
+    mem_limit: 512m
+
+  db:
+    <<: *hardening
+    image: ${POSTGRES_IMAGE:-release.invalid/postgres:unset}
+    user: postgres
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_USER: app
+      # Reachable by nothing: no network at all.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    network_mode: none
+    volumes:
+      # Anonymous, so it goes with the container.
+      - /var/lib/postgresql
+    shm_size: 128m
+    mem_limit: 512m
+    healthcheck:
+      # Over TCP: the server that initializes the cluster listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
