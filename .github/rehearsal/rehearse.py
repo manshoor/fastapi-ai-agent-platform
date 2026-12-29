@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import redirect_stderr
 from datetime import datetime
@@ -57,6 +58,9 @@ DEADLINE_SECONDS = 25 * 60
 # No commit of this repository.
 WRONG_COMMIT = "f" * 40
 ROWS_SECONDS = 60
+# 3 of 8 deploys failed beside two loops with the fault present, so 8 miss it 2 times in 100.
+ONE_OFF_LOOPS = 2
+DEPLOYS_BESIDE_ONE_OFFS = 8
 # What prod_backup.py says about a snapshot it will not restore.
 NOT_COMPLETE = "is not a complete backup of this server"
 # restic calls a lock stale after 30 minutes.
@@ -836,6 +840,32 @@ def check_alerts() -> None:
     reh_flow.wait_for_mail(OPERATOR, "cleared: container-worker")
 
 
+def deploys_beside_one_offs(releases: reh_host.Releases) -> None:
+    """An operator's `compose run` beside a deploy must not be taken for the service.
+
+    On the runner's own Compose, `exec` can pick such a one-off container.
+    """
+    command = [*compose(), "run", "--rm", "--no-deps", "-T", "api", "true"]
+    stop, ran = threading.Event(), []
+
+    def loop() -> None:
+        while not stop.is_set():
+            if not subprocess.run(command, capture_output=True).returncode:
+                ran.append(None)
+
+    threads = [threading.Thread(target=loop) for _ in range(ONE_OFF_LOOPS)]
+    for thread in threads:
+        thread.start()
+    try:
+        codes = [deploy(releases, "first")[0] for _ in range(DEPLOYS_BESIDE_ONE_OFFS)]
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+    print(f"Deploy exit codes {codes} beside {len(ran)} one-off containers")
+    reh_checks.check_beside_one_offs(codes, len(ran))
+
+
 def faults(releases: reh_host.Releases) -> None:
     """Dependencies stop and start, data survives `down` and `up`, and alerts arrive."""
     step("fresh install and data")
@@ -854,6 +884,11 @@ def faults(releases: reh_host.Releases) -> None:
 
     step("a status alert reaches the operator")
     check_alerts()
+
+    # Last: a failure here leaves the other checks reported.
+    step("deploys beside one-off containers")
+    deploys_beside_one_offs(releases)
+    reh_flow.check_data(account)
 
 
 SCENARIOS = {"release": release, "data": data, "faults": faults}
@@ -889,6 +924,7 @@ def main(argv: list[str]) -> int:
         print(f"Server scripts run as root by {sys.executable} {sys.version.split()[0]}")
         # prod_deploy.py refuses an old one itself; this only says which it was.
         print(sh("gh", "--version").splitlines()[0])
+        print(sh("docker", "compose", "version").strip())
         # Decided before the rehearsal starts anything, and the summary's first line.
         path = reh_relay.https_path(reh_host.web_sockets())
         summarize(f"**{path.value}**")

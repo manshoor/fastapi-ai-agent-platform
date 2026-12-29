@@ -414,3 +414,14 @@ def test_a_wrong_clock_is_noticed():
     reh_clock.compare("Wed, 23 Dec 2026 10:00:20 GMT", now)
     with pytest.raises(reh_host.RehearsalError):
         reh_clock.compare("Wed, 23 Dec 2026 10:35:00 GMT", now)
+
+
+@pytest.mark.parametrize(
+    ("codes", "one_offs"),
+    [([0, 0, 1], 40), ([0, 0, 0], 0)],
+    ids=["a-deploy-failed", "no-one-off-ran"],
+)
+def test_deploys_beside_one_offs_must_all_pass_beside_real_ones(codes, one_offs):
+    reh_checks.check_beside_one_offs([0, 0, 0], 40)
+    with pytest.raises(reh_host.RehearsalError):
+        reh_checks.check_beside_one_offs(codes, one_offs)

@@ -182,6 +182,16 @@ def check_site_untouched(log: list) -> None:
             raise RehearsalError(f"the site was touched: {' '.join(command[-4:])}")
 
 
+def check_beside_one_offs(codes: list[int], one_offs: int) -> None:
+    """`codes` are the deploys' exit codes; `one_offs` counts the containers that ran."""
+    if not one_offs:
+        raise RehearsalError("no one-off container ran beside the deploys: nothing is proven")
+    if failed := sum(map(bool, codes)):
+        raise RehearsalError(
+            f"{failed} of {len(codes)} deploys failed beside {one_offs} one-off containers"
+        )
+
+
 class Peaks(NamedTuple):
     memory: dict[str, float]
     total: float  # all services at once
