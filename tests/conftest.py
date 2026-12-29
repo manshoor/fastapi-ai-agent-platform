@@ -1,5 +1,6 @@
 """Integration fixtures clean only explicitly dedicated test destinations."""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from uuid import uuid4
@@ -12,7 +13,7 @@ from redis.asyncio import Redis
 from redis.asyncio.connection import parse_url
 from redis.exceptions import RedisError
 from sqlalchemy import URL, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
@@ -87,14 +88,26 @@ async def _empty_redis(redis_url: str) -> None:
         await redis.aclose()
 
 
-# Open one app connection to each store, as cleanup on the app's own clients used to, so a
-# test's first request does not pay for connecting. A slow connect here fails nothing.
+# Open the app's whole database pool and one Redis connection before the test. Otherwise a
+# test's concurrent requests connect while they run, and on a busy runner a connect can
+# exceed the app's 1 s bound (503). A slow connect here fails nothing.
 async def _warm_up(application: FastAPI) -> None:
-    with suppress(OSError, TimeoutError):
-        async with application.state.engine.connect():
-            pass
+    await _fill_pool(application.state.engine)
     with suppress(RedisError):
         await application.state.redis.ping()
+
+
+async def _fill_pool(engine: AsyncEngine) -> None:
+    async def connect() -> AsyncConnection | None:
+        with suppress(OSError, TimeoutError):
+            return await engine.connect().start()
+        return None
+
+    # All at once and held together: the pool keeps only as many as were ever open at once.
+    connections = await asyncio.gather(*(connect() for _ in range(engine.pool.size())))
+    for connection in connections:
+        if connection is not None:
+            await connection.close()
 
 
 @pytest.fixture

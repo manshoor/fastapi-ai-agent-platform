@@ -62,6 +62,12 @@ services:
     environment:
       <<: *test-environment
       PYTHONPATH: /app
+      # Longer than production (1 s and 2000 ms): on a slow CI runner a connect or a wait
+      # for a pool connection passed 1 s, and a wait for a row lock passed 2 s. The pool
+      # value also bounds connects. The statement value stays under the fixed 3 s client
+      # command timeout (app/db.py). Tests of these bounds set their own short values.
+      DB_POOL_TIMEOUT_SECONDS: "10"
+      DB_STATEMENT_TIMEOUT_MS: "2900"
     command: ["pytest", "--cov=app", "--cov-report=term-missing"]
     depends_on:
       db:
