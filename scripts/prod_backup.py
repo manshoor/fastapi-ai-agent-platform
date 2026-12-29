@@ -121,7 +121,7 @@ def _stopped(number: int, frame: object) -> None:
         os.dup2(gone, 2)
     # An exec step is waited for: silence looks like a hang and invites `kill -9`.
     with suppress(OSError):
-        os.write(2, b"stopping: finishing the current step first\n")
+        os.write(2, b"stopping: a step that has not ended is waited for\n")
     sys.exit("stopped")
 
 

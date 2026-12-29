@@ -16,29 +16,23 @@ No command here has run on Linux or on a real server. Each block is marked:
 
 ## Before the launch day
 
-- Set `FIRST_RELEASE` (below). While it is empty, every deploy and rollback is refused.
+- `FIRST_RELEASE` (below) is set. Were it empty, every deploy and rollback would be refused.
 - Have ready: a Hetzner account, the domain, an OpenAI key made for this app, an SMTP
   account with a verified sender, and an S3 bucket with its own key pair.
 
 ### `FIRST_RELEASE`
 
-The oldest commit the server may run. It must contain the backup scripts: after a rollback
-to an older one, the nightly backup fails. Use the merge commit of pull request 33, or a
-later commit of `main`. Run this on your own computer, not on the server: it needs a `gh`
-that is signed in. [not run]
+The oldest commit the server may run, in `scripts/prod_deploy.py`. The server reads it from
+`origin/main`. It is the merge commit of pull request 36: a rollback runs the scripts of the
+commit it checks out, and older ones can fail a good deploy.
 
-```bash
-gh pr view 33 --repo manshoor/fastapi-ai-agent-platform --json mergeCommit --jq .mergeCommit.oid
-```
-
-On a branch, put all 40 characters into this line of `scripts/prod_deploy.py`, keeping its
-form, then open a pull request and merge it:
+Deploy that commit or a later one. Raise the value only when an older release must never run
+again: put all 40 characters into this line, keeping its form, then open a pull request and
+merge it.
 
 ```python
 FIRST_RELEASE = "<40-character commit>"
 ```
-
-The server reads the line from `origin/main`. Deploy that merge or a later commit.
 
 ## DNS
 

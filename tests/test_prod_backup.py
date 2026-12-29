@@ -485,11 +485,12 @@ def test_the_checked_snapshot_is_the_one_restored(dirs):
     assert full in restored and "ffff" not in restored
 
 
-def test_a_stop_says_that_the_step_finishes_first(capfd):
-    """A silent wait looks like a hang, and invites `kill -9`."""
+def test_a_stop_says_that_a_running_step_is_waited_for(capfd):
+    """A silent wait looks like a hang, and invites `kill -9`. systemd ends the step with
+    the same signal, so the line must not claim that one still runs."""
     with pytest.raises(SystemExit), backup["stop_signals"]():
         os.kill(os.getpid(), signal.SIGTERM)
-    assert "finishing the current step first" in capfd.readouterr().err
+    assert "a step that has not ended is waited for" in capfd.readouterr().err
 
 
 def test_a_stop_still_works_when_nothing_can_be_written(monkeypatch):
