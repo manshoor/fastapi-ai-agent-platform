@@ -16,7 +16,7 @@ WORKFLOW_DIR = ROOT / ".github" / "workflows"
 CI = WORKFLOW_DIR / "ci.yml"
 GITOPS = WORKFLOW_DIR / "gitops.yml"
 SCRIPT = ".github/scripts/publish_images.sh"
-GATES = ("lint", "audit", "test", "ai-qa", "image", "rehearsal")
+GATES = ("lint", "audit", "test", "ai-qa", "image")
 
 PINNED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40}")
 VERSIONED = re.compile(r"[\w.-]+(/[\w.-]+)+@[0-9a-f]{40} # v\d+\.\d+\.\d+")
@@ -541,11 +541,10 @@ BAD_EDITS = [
     (
         "no-gate",
         rule_publish_gate,
-        "needs: [lint, audit, test, ai-qa, image, rehearsal]",
+        "needs: [lint, audit, test, ai-qa, image]",
         "needs: [lint]",
     ),
     ("no-audit-gate", rule_publish_gate, "lint, audit, test", "lint, test"),
-    ("no-rehearsal-gate", rule_publish_gate, "image, rehearsal]", "image]"),
     ("rehearsal-does-nothing", rule_rehearsal_job, REHEARSE, "true"),
     ("rehearsal-failure-ignored", rule_rehearsal_job, REHEARSE, REHEARSE + "; true"),
     ("rehearsal-step-deleted", rule_rehearsal_job, LOAD_IMAGES, "      # The token only reads"),

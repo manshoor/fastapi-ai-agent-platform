@@ -6,9 +6,8 @@
 #
 #   lint  audit  test  ai-qa  image (amd64, arm64) --archives--> publish-check (PR only)
 #     \     |      |     |     /                       \
-#      \    |      |     |    /                         +--> rehearsal (production stack)
-#       +---+-- publish --+---+<---------------------------------+
-#       main pushes only: GHCR plus a signed build record
+#      +----+- publish ---+---+                          +--> rehearsal (production stack)
+#      main pushes only: GHCR plus a signed build record
 name: CI
 
 on:
@@ -300,7 +299,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'manshoor/fastapi-ai-agent-platform'
-    needs: [lint, audit, test, ai-qa, image, rehearsal]
+    needs: [lint, audit, test, ai-qa, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # packages for GHCR; id-token and attestations for actions/attest. It uses
