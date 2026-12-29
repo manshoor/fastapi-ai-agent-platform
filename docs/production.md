@@ -70,8 +70,11 @@ Ubuntu 24.04. All of this section is [not run].
   the server does not filter the ports Docker publishes.
 - Security updates: `sudo apt install unattended-upgrades`. The clock must be synchronised
   (`timedatectl` says so): tokens and certificates depend on it.
-- Docker Engine 25 or newer with the Compose 2.30 (or newer) and buildx plugins, from
-  [Docker's repository](https://docs.docker.com/engine/install/ubuntu/).
+- Docker Engine 25 or newer with the Compose and buildx plugins, from
+  [Docker's apt repository](https://docs.docker.com/engine/install/ubuntu/). Compose 2.39.3
+  or newer is recommended: an older one lets a plain `dc exec` enter a `compose run`
+  container that happens to be running. The scripts ask for the service's own container, so
+  they run with 2.30 or newer.
 - `git`, `openssl`, `python3` (3.12).
 - `gh` 2.68.0 or newer, from
   [GitHub's apt repository](https://github.com/cli/cli/blob/trunk/docs/install_linux.md).
@@ -283,7 +286,11 @@ The commit that runs now is in `/var/lib/fastapi/release.env`, as `APP_COMMIT`.
 
 **A kill part way through a deploy** (`kill -9`, a power cut, a reboot) can leave the site
 offline. It stays offline: no timer and no restart policy brings it back. Run the same
-deploy command again.
+deploy command again. That first rerun can fail with `exited (137)`: run the same command
+once more.
+
+When systemd stops a unit during `pg_dump` or a load, `deploy.lock` can be free while the
+work ends inside the database container: wait a few minutes before you deploy.
 
 While a deploy has left the edge stopped (`/var/lib/fastapi/edge.stopped`),
 `prod_certs.py` keeps the app stopped and the site answers 502. Do not delete the file.

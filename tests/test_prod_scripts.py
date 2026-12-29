@@ -264,7 +264,7 @@ def test_a_renewal_never_starts_the_edge(tmp_path):
     code, commands = run(tmp_path, "renew")
     assert code == 0
     assert starts(commands) == []
-    assert commands[0][-4:] == ["exec", "-T", "edge", "true"]
+    assert commands[0][-6:] == ["exec", "--index", "1", "-T", "edge", "true"]
     assert commands[-1][-4:] == ["edge", "nginx", "-s", "reload"]
 
 

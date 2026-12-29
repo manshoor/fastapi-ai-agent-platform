@@ -95,6 +95,9 @@ DOCKER_ENVIRONMENT += ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 PROJECT = "fastapi-prod"
 # Seconds. A wait left over from a killed run must end, or it holds the lock for ever.
 WAIT_SECONDS = 600
+# Every exec goes through this. Compose before 2.39.3 otherwise picks a `compose run`
+# one-off, numbered -1, ahead of the service's own container.
+EXEC = ["exec", "--index", "1", "-T"]
 # `compose ps --all` fails with this when a `compose run` container goes while it lists.
 VANISHED = "No such container"
 LIST_TRIES = 5
@@ -115,6 +118,8 @@ TIME_LIMITS |= {"python": 600, "exec": 600}
 _UNTIL: list[float] = []
 # What a step gets once that moment has passed: enough to fail on its own.
 MIN_STEP_SECONDS = 60
+# The limiter's exit status when the time is up.
+TIMED_OUT = 124
 # At the limit, or at a stop, the client is ended, then killed; a `compose run` container
 # is then stopped and removed. All of it fits in the 90 seconds systemd gives a stop.
 LIMITER = """
@@ -155,6 +160,8 @@ try:
         for each in (signal.SIGTERM, signal.SIGINT):
             signal.signal(each, stop)
         if noted:
+            # As in stop(): a second one must not end this.
+            ignore()
             raise Stopped
     sys.exit(child.wait(int(sys.argv[1])))
 except subprocess.TimeoutExpired:
@@ -209,6 +216,13 @@ sys.exit("sign-up is open: an account was made without an invite")
 
 class DeployError(RuntimeError):
     pass
+
+
+def _failed(command: list[str], code: int, seconds: float) -> DeployError:
+    # The limiter's own message is lost where stderr is dropped, as for restic in a timer.
+    why = f", its time limit ended it after {seconds:.0f} s," if code == TIMED_OUT else ""
+    # Compose commands carry long paths: name the last few words.
+    return DeployError(f"exit {code}{why} at: {' '.join(command[-6:])[:120]}")
 
 
 @dataclass(frozen=True)
@@ -435,11 +449,11 @@ class _Deployer:
     def _ok(self, command: list[str], output: Path | None = None, stdin: Path | None = None) -> str:
         self.stop.check()
         extra = () if stdin is None else (stdin,)
+        started = time.monotonic()
         code, text = self.run(command, output, *extra)
         if code:
             self.stop.check()
-            # Compose commands carry long paths: name the last few words.
-            raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
+            raise _failed(command, code, time.monotonic() - started)
         return text
 
     def _code(self, command: list[str]) -> int:
@@ -468,6 +482,7 @@ class _Deployer:
     def _listing(self, release: Path, arguments: list[str]) -> str:
         """Asked again only for a container that vanished: any other error is a failure."""
         command = self._command(release, *arguments)
+        started = time.monotonic()
         for tried in range(1, LIST_TRIES + 1):
             self.stop.check()
             code, text = self.run(command, None)
@@ -476,7 +491,7 @@ class _Deployer:
             if VANISHED not in text or tried == LIST_TRIES:
                 break
         self.stop.check()
-        raise DeployError(f"exit {code} at: {' '.join(command[-6:])[:120]}")
+        raise _failed(command, code, time.monotonic() - started)
 
     def _is_ancestor(self, older: str, newer: str) -> bool:
         return self._code(["git", "merge-base", "--is-ancestor", older, newer]) == 0
@@ -656,7 +671,7 @@ class _Deployer:
         folder.mkdir(mode=PRIVATE_DIR, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
         target = folder / f"before-{stamp}-{commit[:12]}.dump"
-        command = self._command(release, "exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app")
+        command = self._command(release, *EXEC, "db", "pg_dump", "-U", "app", "-Fc", "app")
         # Named only when complete: a cut one is never counted or restored.
         for left in folder.glob("*.partial"):
             left.unlink()
@@ -718,7 +733,7 @@ class _Deployer:
         self._stop(release, "edge")
         self._up(release, "--no-deps", *APP_SERVICES)
         self._check_running(release)
-        self._compose(release, "exec", "-T", "api", "python", "-c", SIGNUP_PROBE)
+        self._compose(release, *EXEC, "api", "python", "-c", SIGNUP_PROBE)
         # Recreated: a checkout replaces the config file the old container still holds.
         self._up(release, "--force-recreate", "--no-deps", "edge")
         script = self.stack.parent / "scripts" / "prod_smoke.py"

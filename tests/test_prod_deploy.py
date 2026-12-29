@@ -259,7 +259,7 @@ def test_the_order_of_a_deploy(dirs):
         "pg_dump",
         "run --rm --no-deps migrate",
         "--no-deps api worker dispatcher mailer",
-        "exec -T api python",
+        "-T api python",
         "--force-recreate --no-deps edge",
         "prod_smoke.py --domain",
     ]
@@ -309,7 +309,7 @@ def test_a_failed_migration_keeps_the_old_release(dirs):
     assert not server.ran("no-deps api")
 
 
-@pytest.mark.parametrize("failing", ["no-deps api", "exec -T api python", "prod_smoke.py --domain"])
+@pytest.mark.parametrize("failing", ["no-deps api", "-T api python", "prod_smoke.py --domain"])
 def test_a_failure_after_the_migration_switches_the_app_back(dirs, failing):
     installed(dirs)
     server = Server(failing=failing)
@@ -321,7 +321,7 @@ def test_a_failure_after_the_migration_switches_the_app_back(dirs, failing):
     assert f"APP_COMMIT={OLD}" in server.environments[last_start]
 
 
-@pytest.mark.parametrize("failing", ["exec -T api python", "prod_smoke.py --domain"])
+@pytest.mark.parametrize("failing", ["-T api python", "prod_smoke.py --domain"])
 def test_a_failed_first_install_is_taken_off_the_internet(dirs, failing):
     server = Server(failing=failing)
     assert act(dirs, server, "deploy", NEW) != 0
@@ -335,20 +335,20 @@ def test_the_edge_is_down_until_the_new_app_passes_the_probe(dirs, command, comm
     installed(dirs)
     server = Server(head=commit)
     assert act(dirs, server, command, commit) == 0
-    order = ["stop edge", "no-deps api", "exec -T api python", "--no-deps edge"]
+    order = ["stop edge", "no-deps api", "-T api python", "--no-deps edge"]
     positions = [server.index(needle) for needle in order]
     assert positions == sorted(positions)
 
 
 def test_a_failed_probe_never_starts_the_edge(dirs):
-    server = Server(failing="exec -T api python")
+    server = Server(failing="-T api python")
     act(dirs, server, "deploy", NEW)
     assert not server.ran("--no-deps edge")
 
 
 @pytest.mark.parametrize(
     "failing",
-    [["prod_smoke.py --domain", "prod_smoke.py --domain"], ["no-deps api", "exec -T api python"]],
+    [["prod_smoke.py --domain", "prod_smoke.py --domain"], ["no-deps api", "-T api python"]],
 )
 def test_the_site_goes_offline_if_going_back_fails_too(dirs, failing, capsys):
     installed(dirs)
@@ -625,7 +625,7 @@ def test_a_container_running_another_image_fails_the_deploy(dirs, capsys, servic
 
 # After each of these the script has another command to run.
 STEPS = ["attestation verify", " pull", "release-check", "pg_dump", "topic-init"]
-STEPS += ["no-deps migrate", " stop edge", "no-deps api worker", "exec -T api python"]
+STEPS += ["no-deps migrate", " stop edge", "no-deps api worker", "-T api python"]
 STEPS += ["--force-recreate"]
 STOPS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
 
@@ -655,7 +655,7 @@ def test_a_second_signal_does_not_cut_the_way_back(dirs, no_redirect):
     installed(dirs)
     server = Server()
     # The second one arrives while the previous app is being put back.
-    server.signals = [("no-deps api worker", signal.SIGINT), ("exec -T api python", signal.SIGINT)]
+    server.signals = [("no-deps api worker", signal.SIGINT), ("-T api python", signal.SIGINT)]
     assert act(dirs, server, "deploy", NEW) != 0
     assert (
         "--force-recreate"
@@ -665,7 +665,7 @@ def test_a_second_signal_does_not_cut_the_way_back(dirs, no_redirect):
 
 def test_a_stopped_first_install_says_what_to_run(dirs, capsys):
     server = Server()
-    server.signals = [("exec -T api python", signal.SIGTERM)]
+    server.signals = [("-T api python", signal.SIGTERM)]
     assert act(dirs, server, "deploy", NEW) != 0
     errors = capsys.readouterr().err
     assert "offline" in errors and f"deploy {NEW}" in errors and "prod_deploy.py" in errors
@@ -941,7 +941,7 @@ def test_a_rerun_then_goes_on_as_usual(dirs):
 def test_a_recorded_release_that_cannot_serve_keeps_the_edge_closed(dirs, monkeypatch):
     marker = killed_switch(dirs)
     free_space(monkeypatch, 1)
-    server = Down(failing="exec -T api python")
+    server = Down(failing="-T api python")
     assert act(dirs, server, "deploy", NEW) != 0
     assert not server.ran("--force-recreate --no-deps edge") and marker.exists()
 
@@ -1006,7 +1006,7 @@ def test_the_last_message_tells_of_a_recovery(dirs, capsys):
 def test_the_last_message_tells_of_a_failed_recovery(dirs, monkeypatch, capsys):
     killed_switch(dirs)
     free_space(monkeypatch, 1)
-    assert act(dirs, Down(failing="exec -T api python"), "deploy", NEW) != 0
+    assert act(dirs, Down(failing="-T api python"), "deploy", NEW) != 0
     errors = capsys.readouterr().err
     assert "The site is offline" in errors and "Run again: sudo" in errors
 
@@ -1103,7 +1103,7 @@ def test_the_marker_lasts_while_the_edge_is_stopped_on_purpose(dirs):
     installed(dirs)
     marker = dirs[1] / "edge.stopped"
     assert not marker.exists()
-    server = Server(failing=["prod_smoke.py --domain", "exec -T api python"])
+    server = Server(failing=["prod_smoke.py --domain", "-T api python"])
     assert act(dirs, server, "deploy", NEW) != 0
     assert marker.exists()
 
@@ -1581,3 +1581,63 @@ def test_an_exec_client_still_ends_at_its_limit(tmp_path, monkeypatch):
     started = time.monotonic()
     code, _ = deploy["_run"](["docker", "compose", "exec", "-T", "db", "true"])
     assert code == 124 and time.monotonic() - started < 8
+
+
+# Sends a second stop before the limiter runs the line after the one it caught the first on.
+STOP_AGAIN = """
+import os, signal, sys
+
+def trace(frame, event, argument):
+    if event == "line" and frame.f_lineno == {line} and frame.f_code.co_filename == "<string>":
+        os.kill(os.getpid(), signal.SIGTERM)
+    return trace
+
+sys._getframe().f_trace = trace
+sys.settrace(trace)
+"""
+
+
+def test_a_second_stop_as_a_run_step_starts_cannot_leave_it(tmp_path, monkeypatch):
+    log = stuck_run(tmp_path, monkeypatch)
+    command = deploy["_limited"](["docker", "compose", "run", "--rm", "migrate"])
+    # The prelude moves the script down: find the line in the whole of it.
+    whole = STOP_AGAIN + STOP_AT_START + command[3]
+    line = whole.splitlines().index("    code = 143") + 1
+    command[3] = whole.replace("{line}", str(line))
+    done = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    assert done.returncode == 143, done.stderr
+    assert "rm --force left-over" in log.read_text()
+
+
+def test_exec_never_picks_a_one_off(dirs):
+    """Compose before 2.39.3 gives `exec` a `compose run` container, numbered -1, ahead of
+    the service's own, unless a container number is asked for."""
+
+    class OldCompose(Server):
+        def __call__(self, command, output=None):
+            if "exec" in command and command[command.index("exec") + 1 :][:2] != ["--index", "1"]:
+                self.commands.append(command)
+                return 1, ""  # "container ... is not running"
+            return super().__call__(command, output)
+
+    installed(dirs)
+    assert act(dirs, OldCompose(head=NEW), "deploy", NEW) == 0
+
+
+def test_every_exec_of_the_server_scripts_asks_for_container_one():
+    lists = []
+    for path in sorted((ROOT / "scripts").glob("prod_*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.List):
+                words = [getattr(item, "value", None) for item in node.elts]
+                if "exec" in words:
+                    lists.append((path.name, words[words.index("exec") :][:3]))
+    assert lists and all(words == ["exec", "--index", "1"] for _, words in lists), lists
+
+
+@pytest.mark.parametrize("words", [["pull"], ["run", "--rm", "--no-deps", "migrate"]])
+def test_a_step_ended_by_its_limit_says_so(dirs, words):
+    """In a timer's journal restic's own output is dropped: "exit 124" says nothing."""
+    deployer = deploy["_Deployer"](dirs[0], lambda command, output: (124, ""), None, "p")
+    with pytest.raises(deploy["DeployError"], match=r"time limit ended it after \d+ s"):
+        deployer._ok(["docker", "compose", *words])

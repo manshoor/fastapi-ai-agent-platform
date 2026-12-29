@@ -35,6 +35,7 @@ from runpy import run_path
 
 deploy = run_path(str(Path(__file__).with_name("prod_deploy.py")))
 DeployError = deploy["DeployError"]
+EXEC = deploy["EXEC"]
 
 MANIFEST_FORMAT = 1
 MANIFEST = "manifest.json"
@@ -187,7 +188,7 @@ def check_restic_env(config: Path) -> None:
 
 
 def count_rows(stack, release: Path, dump: Path) -> tuple[dict[str, int], str]:
-    command = stack._command(release, "exec", "-T", "db", "bash", "-c", COUNT_ROWS)
+    command = stack._command(release, *EXEC, "db", "bash", "-c", COUNT_ROWS)
     rows, head = {}, ""
     for line in stack._ok(command, stdin=dump).splitlines():
         name, _, value = line.partition(" ")
@@ -233,7 +234,7 @@ def load_dump(
     """
     rows = json.dumps(manifest["rows"])
     # "load" is the script's $0, and marks it as the command without a time limit.
-    command = ["exec", "-T", "db", "bash", "-c", LOAD, "load", clean_up, rows, comment]
+    command = [*EXEC, "db", "bash", "-c", LOAD, "load", clean_up, rows, comment]
     try:
         stack._ok(stack._command(release, *command), stdin=folder / DUMP)
     except DeployError:
@@ -250,7 +251,7 @@ def load_dump(
 
 def await_load(stack, release: Path) -> None:
     """Return once no load is running in the database container."""
-    stack._compose(release, "exec", "-T", "db", "flock", "/tmp/load.lock", "true")
+    stack._compose(release, *EXEC, "db", "flock", "/tmp/load.lock", "true")
 
 
 def check_contents(stack, release: Path, folder: Path, manifest: dict) -> None:
@@ -322,7 +323,7 @@ def _dump(stack) -> None:
     if not stack._database_runs(stack.current):
         raise DeployError("the database is not running")
     query = ["psql", "-U", "app", "-d", "app", "-At", "-c", "SELECT pg_database_size('app')"]
-    size = int(stack._compose(stack.current, "exec", "-T", "db", *query).strip())
+    size = int(stack._compose(stack.current, *EXEC, "db", *query).strip())
     if shutil.disk_usage(stack.state).free < size + SPARE_BYTES:
         raise DeployError("not enough free disk for a dump")
 
@@ -334,7 +335,7 @@ def _dump(stack) -> None:
         partial = folder / (DUMP + ".partial")
         # Private before the first byte: it holds every account.
         partial.touch(mode=deploy["PRIVATE_FILE"])
-        command = ["exec", "-T", "db", "pg_dump", "-U", "app", "-Fc", "app"]
+        command = [*EXEC, "db", "pg_dump", "-U", "app", "-Fc", "app"]
         stack._ok(stack._command(stack.current, *command), partial)
         if not partial.stat().st_size:
             raise DeployError("the backup is empty")

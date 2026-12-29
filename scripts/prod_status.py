@@ -89,7 +89,7 @@ def _compose(stack, *arguments: str) -> tuple[int, str]:
 def _application(stack) -> dict[str, str]:
     module = ["python", "-m", "app.admin", "status"]
     # A one-off container only when the api cannot be entered.
-    for how in (["exec", "-T"], ["run", "--rm", "--no-deps", "-T"]):
+    for how in (deploy["EXEC"], ["run", "--rm", "--no-deps", "-T"]):
         _, text = _compose(stack, *how, "api", *module)
         try:
             return dict(json.loads(text.strip().splitlines()[-1])["alerts"])
