@@ -52,7 +52,7 @@ def _remove(stack) -> None:
 
 def _check(stack, manifest: dict) -> None:
     query = ["psql", "-U", "app", "-d", "app", "-At", "-c", CHECK]
-    answer = stack._compose(stack.current, "exec", "-T", "db", *query).strip()
+    answer = stack._compose(stack.current, *deploy["EXEC"], "db", *query).strip()
     expected = [0, manifest["rows"]["users"], manifest["rows"]["items"], manifest["head"]]
     if answer != "|".join(str(value) for value in expected):
         raise DeployError(f"the restored database is wrong: {answer}")

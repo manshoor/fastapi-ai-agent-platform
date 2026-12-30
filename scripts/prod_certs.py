@@ -108,14 +108,14 @@ def _lock(state: Path) -> Iterator[bool]:
 
 
 def _certificate(args: argparse.Namespace, compose: list[str], domain: str, run: Runner) -> int:
-    nginx = [*compose, "exec", "-T", "edge", "nginx"]
+    nginx = [*compose, *deploy["EXEC"], "edge", "nginx"]
     one_off = [*compose, "--profile", "ops", "run", "--rm", "--no-deps"]
     # The edge serves the challenge files. A timer must not start one that a deploy or the
     # operator stopped; check and issue are run by hand, before the first deploy too.
     if args.action != "renew":
         wait = ["--wait", "--wait-timeout", str(WAIT_SECONDS)]
         steps = [[*compose, "up", *wait, "--detach", "--no-deps", "edge"]]
-    elif run([*compose, "exec", "-T", "edge", "true"]):
+    elif run([*compose, *deploy["EXEC"], "edge", "true"]):
         print("the edge is not running: nothing renewed. Start it, or run issue.")
         return 0
     else:
@@ -159,7 +159,7 @@ def main(argv: list[str], run: Runner = _run, project: str = PROJECT) -> int:
             return 1
         # check and issue start the edge; renew never does. A deploy that left it stopped
         # did not check the app behind it: then the edge starts alone and answers 502.
-        running = [*compose, "exec", "-T", "edge", "true"]
+        running = [*compose, *deploy["EXEC"], "edge", "true"]
         if args.action != "renew" and stopped.exists() and run(running):
             if code := run([*compose, "stop", *APP_SERVICES]):
                 print(f"FAIL: exit {code}: the app could not be stopped", file=sys.stderr)

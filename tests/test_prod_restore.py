@@ -263,7 +263,7 @@ def test_a_restore_does_nothing_while_the_repository_is_in_use(dirs, monkeypatch
     assert not server.ran("restic") and not server.ran("stop edge")
 
 
-WAIT = "exec -T db flock /tmp/load.lock true"
+WAIT = "-T db flock /tmp/load.lock true"
 
 
 def test_a_load_has_no_time_limit(dirs):  # noqa: F811

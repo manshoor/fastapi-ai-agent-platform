@@ -483,3 +483,19 @@ def test_the_checked_snapshot_is_the_one_restored(dirs):
         fetch(dirs, server, "ffff")
     restored = server.commands[server.index("restic restore")]
     assert full in restored and "ffff" not in restored
+
+
+def test_a_stop_says_that_the_step_finishes_first(capfd):
+    """A silent wait looks like a hang, and invites `kill -9`."""
+    with pytest.raises(SystemExit), backup["stop_signals"]():
+        os.kill(os.getpid(), signal.SIGTERM)
+    assert "finishing the current step first" in capfd.readouterr().err
+
+
+def test_a_stop_still_works_when_nothing_can_be_written(monkeypatch):
+    def gone(descriptor, data):
+        raise OSError("the terminal is gone")
+
+    with pytest.raises(SystemExit), backup["stop_signals"]():
+        monkeypatch.setattr(os, "write", gone)
+        os.kill(os.getpid(), signal.SIGTERM)

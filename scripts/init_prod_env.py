@@ -53,8 +53,10 @@ MAIL_TEMPLATE = """\
 # Both or neither:
 # SMTP_USERNAME=
 # SMTP_PASSWORD=
+# How long the mail server may take to answer, at most 30. One that confirms more slowly
+# delivers mails whose codes never work: leave it at 30.
+SMTP_TIMEOUT_SECONDS=30
 # Optional:
-# SMTP_TIMEOUT_SECONDS=10
 # EMAIL_LINK_BASE_URL= (an https:// address of your client)
 # MAIL_POLL_SECONDS=2
 """
@@ -140,7 +142,7 @@ def unknown_mail_names(text: str) -> list[str]:
     Returns the setting's name, or the line number where the line is not NAME=value: the
     rest of such a line may be a password, so it is never repeated.
     """
-    known = set(re.findall(r"^# ([A-Z_]+)=", MAIL_TEMPLATE, re.MULTILINE))
+    known = set(re.findall(r"^(?:# )?([A-Z_]+)=", MAIL_TEMPLATE, re.MULTILINE))
     found = []
     for number, line in enumerate(text.splitlines(), 1):
         if not line.lstrip().startswith(("SMTP_", "MAIL_")):
