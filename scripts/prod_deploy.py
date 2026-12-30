@@ -42,9 +42,9 @@ from pathlib import Path
 from runpy import run_path
 from typing import TextIO
 
-# The first commit allowed to run in production: the one that has invite-only sign-up, the
-# item cap and the daily rewrite limits. Empty refuses every deploy and rollback.
-FIRST_RELEASE = ""
+# The first commit allowed to run in production. Older ones lack the launch limits or can fail
+# a good deploy. Empty refuses every deploy and rollback.
+FIRST_RELEASE = "641d574efc467d6e70480c3801fa9c759a8bfe9c"
 
 ROOT = Path(__file__).resolve().parents[1]
 STACK = ROOT / "compose.prod.yaml"

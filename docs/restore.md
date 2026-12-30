@@ -35,20 +35,40 @@ A restore goes into an empty database only. You lose what changed after the back
    old one again, and whoever knew the old one can sign in until they do.
 10. Delete the accounts that were deleted after the backup, and send new invites.
 11. Take a backup and test it: `sudo python3 scripts/prod_backup.py run`, then
-    `sudo python3 scripts/prod_restore_test.py`, then `sudo python3 scripts/prod_backup.py
-    prune`. **Do not run `init`**: the repository exists.
+    `sudo python3 scripts/prod_restore_test.py`. **Do not run `init`**: the repository
+    exists. **Do not run `prune`**: see "Keep the snapshot you restored from".
 12. Install the timers: step 6 of [backup.md](backup.md). Without them this server takes no
-    backups and sends no alerts.
+    backups and sends no alerts. Then hold the prune timer, as below.
+
+## Keep the snapshot you restored from
+
+The prune, each Sunday 04:30 UTC, keeps only the last backup of each day. A later backup on
+the same UTC day, such as the one in step 11, makes it delete the earlier one. Hold it until
+you are satisfied with the restored data: [not run]
+
+```bash
+sudo systemctl disable --now fastapi-prune.timer
+```
+
+Then start it again. It may prune at once, if a Sunday passed meanwhile: [not run]
+
+```bash
+sudo systemctl enable --now fastapi-prune.timer
+```
+
+Backups go on while it is held. A long hold raises the "no prune" alert.
 
 ## On the same server
 
 The database must be empty, so its volume has to go first. This deletes the current data:
 make a backup of it, or be sure you do not need it.
 
+First hold the prune timer: see "Keep the snapshot you restored from".
+
 1. `sudo python3 scripts/prod_backup.py run`, if the database still answers.
 2. Stop the stack: `sudo docker compose -p fastapi-prod down`. Never add `-v`.
 3. `sudo docker volume rm fastapi-prod_postgres_data`
-4. Continue from step 5 above. The timers are already installed; step 12 changes nothing.
+4. Continue from step 5 above. The timers are already installed; skip step 12.
 
 ## If a restore stops
 
