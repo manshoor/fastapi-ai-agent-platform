@@ -283,8 +283,9 @@ offline. It stays offline: no timer and no restart policy brings it back. Run th
 deploy command again. That first rerun can fail with `exited (137)`: run the same command
 once more.
 
-When systemd stops a unit during `pg_dump` or a load, `deploy.lock` can be free while the
-work ends inside the database container: wait a few minutes before you deploy.
+A time limit or a systemd stop can end a step during `pg_dump` or a load. `deploy.lock` can
+then be free while the work ends inside the database container: wait a few minutes before you
+deploy.
 
 While a deploy has left the edge stopped (`/var/lib/fastapi/edge.stopped`),
 `prod_certs.py` keeps the app stopped and the site answers 502. Do not delete the file.
