@@ -51,7 +51,7 @@ TABLES = (
 class _Restorer(deploy["_Deployer"]):
     def _query(self, release: Path, query: str) -> str:
         command = ["psql", "-U", "app", "-d", "app", "-At", "-c", query]
-        return self._compose(release, "exec", "-T", "db", *command).strip()
+        return self._compose(release, *deploy["EXEC"], "db", *command).strip()
 
     def _check_empty(self, release: Path, digest: str) -> bool:
         """True when there is nothing yet; False when this backup is already loaded."""

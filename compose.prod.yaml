@@ -377,7 +377,8 @@ services:
     networks: [data, egress]
     mem_limit: 256m
     restart: unless-stopped
-    stop_grace_period: 30s
+    # It finishes the mail in hand, and SMTP_TIMEOUT_SECONDS is up to 30 per answer.
+    stop_grace_period: 90s
 
 volumes:
   postgres_data:

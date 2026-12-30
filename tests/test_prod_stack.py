@@ -4,6 +4,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from runpy import run_path
 from types import ModuleType, SimpleNamespace
 from uuid import uuid4
 
@@ -314,3 +315,12 @@ def test_the_database_is_healthy_only_when_it_listens_on_tcp(name):
     """While it initialises, PostgreSQL runs a temporary server on its socket only."""
     stack = yaml.safe_load((Path(__file__).parents[1] / name).read_text())
     assert "-h 127.0.0.1" in stack["services"]["db"]["healthcheck"]["test"][-1]
+
+
+def test_a_stopped_mailer_can_finish_a_slow_send():
+    """It finishes the mail in hand: a slow confirmation, then a slow goodbye. A killed
+    one sends again, and the new code voids the one already delivered."""
+    setup = run_path(str(Path(__file__).parents[1] / "scripts" / "init_prod_env.py"))
+    line = re.search(r"^SMTP_TIMEOUT_SECONDS=(\d+)$", setup["MAIL_TEMPLATE"], re.MULTILINE)
+    grace = int(services()["mailer"]["stop_grace_period"].removesuffix("s"))
+    assert grace >= 3 * int(line[1])
